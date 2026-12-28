@@ -2771,6 +2771,7 @@ def test_permissions_three_tiers_fence_the_push_target():
     assert ("*", "deny") in plan_pairs  # the catch-all comes first
     assert ("git fetch *", "allow") in plan_pairs
     assert ("git rebase *", "allow") in plan_pairs
+    assert ("git ls-tree *", "allow") in plan_pairs
     assert ("git commit *", "allow") not in plan_pairs
     assert ("git push *", "allow") not in plan_pairs
 

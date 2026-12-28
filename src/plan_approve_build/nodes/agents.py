@@ -967,6 +967,7 @@ def permissions_for(kind: str, branch: str | None = None) -> list[dict] | None:
         {"action": "shell", "resource": "git show *", "effect": "allow"},
         {"action": "shell", "resource": "git rev-parse *", "effect": "allow"},
         {"action": "shell", "resource": "git rev-list *", "effect": "allow"},
+        {"action": "shell", "resource": "git ls-tree *", "effect": "allow"},
         {"action": "shell", "resource": "git branch *", "effect": "allow"},
         {"action": "shell", "resource": "git remote *", "effect": "allow"},
         {"action": "shell", "resource": "git worktree list *", "effect": "allow"},
