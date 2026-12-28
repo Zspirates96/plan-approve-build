@@ -16,7 +16,7 @@
       },
       "pipeline": {
         "type": "remote",
-        "url": "http://100.70.158.125:2027/mcp",
+        "url": "http://127.0.0.1:2027/mcp",
         "oauth": false,
         "headers": {
           "Authorization": "Bearer pab96"
@@ -31,14 +31,6 @@
         ],
         "disabled": false,
         "codemode": false
-      },
-      "qmd": {
-        "type": "local",
-        "command": [
-          "qmd",
-          "mcp"
-        ],
-        "disabled": true
       }
     }
   },
