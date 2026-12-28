@@ -397,10 +397,6 @@ What runs server-free:
   `dashboard/lib/default-pipeline.json` drifts from the Python
   `DEFAULT_PIPELINE_CONFIG`; regenerate with `uv run python -m
   plan_approve_build.export_default`.
-- **OpenCode config pinning** (`tests/test_opencode_qmd_entry.py`) — fails
-  when the committed `opencode.json` loses its `qmd` MCP entry or ships it
-  without `disabled: true` (or with a dead `enabled` key, which OpenCode
-  v2 ignores): the optional QMD pilot must stay off by default (§11).
 - **`conftest.py`** (root) pins the package under test to THIS checkout —
   the suite always imports the code it sits next to, even when the venv
   belongs to another checkout's editable install.
