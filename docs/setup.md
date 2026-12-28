@@ -379,7 +379,7 @@ What runs server-free:
   (`tests/mock_opencode.py`: `httpx.MockTransport`), so the real client code
   (URL building, auth headers, envelopes, cursor pagination) runs.
 - **`tests/test_pipeline.py`** — schema + compiler + factory: config
-  validation, merge-node wiring, per-repo command overrides, pin lifecycle.
+  validation, merge-node wiring, agent-reported shell commands, pin lifecycle.
 - **`tests/test_queue.py`** — the FIFO dispatcher, tick-by-tick over a fake
   Aegra: FIFO order, slot holding, concurrency, pause, poison pills, the
   zombie-run sweep, the agent-error escalation pass.
@@ -397,10 +397,6 @@ What runs server-free:
   `dashboard/lib/default-pipeline.json` drifts from the Python
   `DEFAULT_PIPELINE_CONFIG`; regenerate with `uv run python -m
   plan_approve_build.export_default`.
-- **OpenCode config pinning** (`tests/test_opencode_qmd_entry.py`) — fails
-  when the committed `opencode.json` loses its `qmd` MCP entry or ships it
-  without `disabled: true` (or with a dead `enabled` key, which OpenCode
-  v2 ignores): the optional QMD pilot must stay off by default (§11).
 - **`conftest.py`** (root) pins the package under test to THIS checkout —
   the suite always imports the code it sits next to, even when the venv
   belongs to another checkout's editable install.
@@ -499,9 +495,12 @@ server, and its **workspace** (a folder of repos — servers carry a workspace,
 not a repo; which repo an issue works on is an issue property). The settings
 page also curates: the GitHub owner/token (test-connection button), the repos
 that appear in the new-issue repo picker (`pipeline/meta` → `repos`), the
-per-repo verify/test/deploy command overrides (`pipeline/repo_commands` —
-each beats the config's `work.command`), the queue concurrency, the auto-model
-priority list + agent/shell timeouts (`pipeline/meta`). The stage-kind →
+queue concurrency, the auto-model
+priority list + agent/shell timeouts (`pipeline/meta`). The shell stages'
+commands are NOT configured anywhere: the implement agent reports the verify
+command (`implement_submit` `verify_command`) and the pr agent the deploy
+command (`pr_submit` `deploy_command`) — the nodes run exactly what they
+report, and a missing report fails the stage into the escalation point. The stage-kind →
 role mapping is fixed: `plan`/`implement`/`verify`/`review`/`pr` → **dev**,
 `test` → **testing**, `deploy` → its configured target (`work.server`, default
 production).
