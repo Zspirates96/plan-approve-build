@@ -41,7 +41,10 @@ as a store signal item (the registry entry ``run_stage_agent`` wrote before
 the send says WHO is reporting and WHAT shape the payload has). The mocked
 agent's replies stay the old free-form verdict texts; the bus converts them
 to the structured payloads the tools deliver (test-only fidelity to what a
-well-behaved agent submits). ``mock_services`` wires the bus to the
+well-behaved agent submits). The implement/pr submissions also carry the
+commands those stages' agents REPORT (``verify_command`` / ``deploy_command``
+— the shell stages have no configured command any more); the defaults are
+scriptable via ``mock.signal_bus``. ``mock_services`` wires the bus to the
 services' store — swapping ``services.store`` in a test keeps the simulation
 on the swapped store (the bus resolves it per report).
 """
@@ -105,6 +108,11 @@ class MockOpenCode:
         # a prompt — the bus resolves the session through the pipeline MCP
         # registry and records the stage's signal.
         self.on_prompt = None
+        # The SignalBus itself (mock_services wires it): tests script the
+        # commands the mocked agents REPORT (``verify_command`` /
+        # ``deploy_command`` — the shell stages have no configured command
+        # any more) through it.
+        self.signal_bus = None
         self.fail_prompts_remaining = 0
         # Next N SHELL runs raise (the verify/deploy hard-failure tests): the
         # shell endpoints answer 500 like a dead OpenCode server mid-command.
@@ -1028,10 +1036,20 @@ class SignalBus:
     where the node polls. The store/namespaces resolve PER REPORT through the
     services, so a test that swaps ``services.store`` keeps the simulation on
     the swapped store.
+
+    The shell stages' commands are REPORTED by the agents (never configured):
+    the implement submission carries ``verify_command``, the pr submission
+    ``deploy_command`` — scriptable here (``mock.signal_bus``; ``None`` = the
+    agent omits the command, which fails the shell stage into escalation).
+    The defaults match the commands the tests' shell scripts key on.
     """
 
     def __init__(self, services):
         self._services = services
+        # What the mocked agents report with their stage tool (see the class
+        # docstring): verify's CI command + deploy's deploy command.
+        self.verify_command: str | None = "make test"
+        self.deploy_command: str | None = "deploy-demo"
 
     def report(self, session_id: str, text: str) -> None:
         services = self._services
@@ -1061,6 +1079,19 @@ class SignalBus:
         }
         if kind in ("review", "test"):
             payload = _verdict_payload(text or "", kind, identity)
+        elif kind == "implement":
+            # The implement agent reports the verify command with its
+            # summary (the real tool REQUIRES it — the shell stage runs it;
+            # ``None`` here simulates the omission).
+            payload = complete_payload(
+                text or "", verify_command=self.verify_command, **identity
+            )
+        elif kind == "pr":
+            # The pr agent reports the deploy command with the PR (the real
+            # tool REQUIRES it — the deploy stage runs it).
+            payload = complete_payload(
+                text or "", deploy_command=self.deploy_command, **identity
+            )
         else:
             payload = complete_payload(text or "", **identity)
         store.put(tuple(signals_ns) + (str(thread_id),), str(stage_key), payload)
@@ -1131,5 +1162,7 @@ def mock_services(
         # production. ``None`` -> the pure store-polling degradation path.
         redis=FakeRedis(),
     )
-    mock.on_prompt = SignalBus(services).report
+    bus = SignalBus(services)
+    mock.signal_bus = bus
+    mock.on_prompt = bus.report
     return services, mock, gh

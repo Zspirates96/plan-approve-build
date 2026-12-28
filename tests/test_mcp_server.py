@@ -598,11 +598,25 @@ def test_tool_schemas_hide_the_context_and_expose_the_contract():
         props = tool.input_schema.get("properties") or {}
         assert "ctx" not in props, f"context leaked into {name}'s schema"
     assert sorted(tools["plan_submit"].input_schema["properties"]) == ["plan"]
-    assert sorted(tools["implement_submit"].input_schema["properties"]) == ["summary"]
+    assert sorted(tools["implement_submit"].input_schema["properties"]) == [
+        "summary",
+        "verify_command",
+    ]
     assert sorted(tools["pr_submit"].input_schema["properties"]) == [
         "body",
+        "deploy_command",
         "pr_number",
         "pr_url",
+    ]
+    # The reported commands are REQUIRED: the shell stages run what the
+    # agents report — no configured command, no default/placeholder.
+    assert sorted(tools["implement_submit"].input_schema.get("required") or []) == [
+        "summary",
+        "verify_command",
+    ]
+    assert sorted(tools["pr_submit"].input_schema.get("required") or []) == [
+        "body",
+        "deploy_command",
     ]
     review = tools["review_submit"].input_schema["properties"]["verdict"]
     assert sorted(review["enum"]) == ["clean", "findings"]
@@ -632,10 +646,10 @@ def test_tool_descriptions_carry_the_signature_and_the_one_shot_rule():
     desc_of = {name: " ".join((t.description or "").split()) for name, t in tools.items()}
     submits = {
         "plan_submit": ["plan"],
-        "implement_submit": ["summary"],
+        "implement_submit": ["summary", "verify_command"],
         "review_submit": ["verdict", "findings", "report"],
         "test_submit": ["verdict", "findings", "report"],
-        "pr_submit": ["body", "pr_number", "pr_url"],
+        "pr_submit": ["body", "deploy_command", "pr_number", "pr_url"],
     }
     for name, params in submits.items():
         desc = desc_of[name]
@@ -674,6 +688,79 @@ def test_call_without_a_request_context_degrades_gracefully():
     result = _run(go())
     text = result.content[0].text if result.content else ""
     assert text.startswith("ERROR")
+
+
+# -- the agents' reported commands ------------------------------------------------------
+
+
+def test_implement_submit_records_the_verify_command_and_refuses_a_blank():
+    """The shell stages' commands are agent-reported: implement_submit
+    REQUIRES ``verify_command`` — the recorded signal carries it (the verify
+    node runs exactly it), and a blank/whitespace-only one is refused with
+    an actionable string BEFORE anything is recorded (no signal, no guard
+    stamp — the refusal precedes every store write)."""
+    aegra = FakeAegra()
+    aegra.seed_registry(
+        "ses_1", kind="implement", stage_id="implement", stage_key="implement"
+    )
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    server = build_server(store)
+
+    async def call(arguments):
+        return await server.call_tool(
+            "implement_submit", arguments, context=StubCtx(
+                {"ai.opencode/sessionID": "ses_1"}
+            )
+        )
+
+    blank = _run(call({"summary": "done", "verify_command": "   "}))
+    text = blank.content[0].text if blank.content else ""
+    assert text.startswith("NOT RECORDED")
+    assert "verify_command" in text
+    # Nothing recorded by the refused call.
+    assert aegra.signal(stage_key="implement") is None
+    assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
+
+    ok = _run(call({"summary": "done", "verify_command": " pytest -q "}))
+    ok_text = ok.content[0].text if ok.content else ""
+    assert ok_text.startswith("Recorded")
+    sig = aegra.signal(stage_key="implement")
+    assert sig is not None
+    assert sig["status"] == STATUS_COMPLETE
+    assert sig["verify_command"] == "pytest -q"  # stored stripped
+
+
+def test_pr_submit_records_the_deploy_command_and_refuses_a_blank():
+    """pr_submit REQUIRES ``deploy_command`` (the deploy node runs exactly
+    what the pr agent reports — the placeholder echo is gone). The
+    conflict-resolution shape may still omit the PR identity, but the
+    command must ride along; a blank one is refused before any write."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", kind="pr", stage_id="pr", stage_key="pr")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    server = build_server(store)
+
+    async def call(arguments):
+        return await server.call_tool(
+            "pr_submit", arguments, context=StubCtx({"ai.opencode/sessionID": "ses_1"})
+        )
+
+    blank = _run(call({"body": "resolved", "deploy_command": "  "}))
+    text = blank.content[0].text if blank.content else ""
+    assert text.startswith("NOT RECORDED")
+    assert "deploy_command" in text
+    assert aegra.signal(stage_key="pr") is None
+    assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
+
+    ok = _run(call({"body": "resolved", "deploy_command": "make ship"}))
+    ok_text = ok.content[0].text if ok.content else ""
+    assert ok_text.startswith("Recorded")
+    sig = aegra.signal(stage_key="pr")
+    assert sig is not None
+    assert sig["status"] == STATUS_COMPLETE
+    assert sig["deploy_command"] == "make ship"
+    assert sig.get("pr_number") is None  # the PR identity stayed optional
+    assert sig.get("pr_url") is None
 
 
 # -- the auth middleware ---------------------------------------------------------------

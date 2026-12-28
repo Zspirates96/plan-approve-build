@@ -11,8 +11,9 @@ resolving every conflict; when any code changed it runs the FULL test suite.
 It pushes the result to the issue branch (``--force-with-lease`` when the
 rebase/merge rewrote its own history), then CREATES THE PR through the
 GitHub CLI (``gh`` — it reads the server's GITHUB_TOKEN env; the agent never
-sees the token) and reports the body + pr_number + pr_url through
-``pr_submit``. If ``gh`` is unavailable, the agent decides: report through
+sees the token) and reports the body + pr_number + pr_url + the repo's
+deploy command through ``pr_submit`` (the deploy stage runs the command the
+agent reports — nothing is configured for it any more). If ``gh`` is unavailable, the agent decides: report through
 the MCP error tool (escalate) or fall back to the REST API with curl.
 
 The divergence path (``state.conflict`` — the merge node found the PR dirty
@@ -94,6 +95,15 @@ def _assert_op_finished(client, directory: str) -> None:
         )
 
 
+def _deploy_hint_updates(signal: dict) -> dict:
+    """The deploy command the agent REPORTED (its pr_submit ``deploy_command``
+    — the prompt carries the required argument): the deploy node runs it.
+    Empty when the signal has none, so a submission without it never clears
+    the hint an earlier round left."""
+    proposed = (signal.get("deploy_command") or "").strip()
+    return {"deploy_command_hint": proposed} if proposed else {}
+
+
 def make_pr_node(
     stage_id: str,
     services,
@@ -172,7 +182,7 @@ def make_pr_node(
             # prompt says so) — the node waits for the report even though the
             # diverge path discards the text (the agent's push publishes the
             # work before it reports).
-            _text, _signal, sess = run_stage_agent(
+            _text, signal, sess = run_stage_agent(
                 state,
                 services,
                 role="dev",
@@ -190,6 +200,10 @@ def make_pr_node(
                 "pr_outcome": "resolved",
                 "conflict": None,
                 "status": "running",
+                # The resolution agent re-reports the deploy command too (its
+                # prompt carries the required argument) — refresh the hint
+                # when the signal has one; never clear a previous hint.
+                **_deploy_hint_updates(signal),
                 "attempts": bump_attempts(state, stage_id),
                 **wt_updates,
                 **sess,
@@ -323,6 +337,10 @@ def make_pr_node(
             # visible without opening the PR.
             "pr_description": body or None,
             "pr_outcome": "created",
+            # The deploy command the agent reported (its pr_submit signal):
+            # the deploy node runs it (an escalation retry's retry_command
+            # still beats it).
+            **_deploy_hint_updates(signal),
             "status": status,
             "attempts": bump_attempts(state, stage_id),
             **wt_updates,

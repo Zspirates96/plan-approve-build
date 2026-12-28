@@ -143,7 +143,10 @@ def test_pr_prompt_carries_title_evidence_and_retry_feedback(stack):
             {"id": "plan", "kind": "plan"},
             {"id": "gate1", "kind": "gate"},
             {"id": "implement", "kind": "implement"},
-            {"id": "verify", "kind": "verify", "work": {"command": "make test"}},
+            # No configured command: the implement agent reports it (the
+            # mock bus defaults to "make test" — the evidence the PR
+            # prompt's CI line pins below).
+            {"id": "verify", "kind": "verify"},
             {"id": "test", "kind": "test"},
             {"id": "review", "kind": "review"},
             {"id": "pr", "kind": "pr"},

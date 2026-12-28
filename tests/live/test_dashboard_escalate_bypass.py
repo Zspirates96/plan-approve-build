@@ -50,7 +50,7 @@ GATE_STAGE = {"id": "gate1", "kind": "gate"}
 DEPLOY_STAGE = {
     "id": "ship",
     "kind": "deploy",
-    "work": {"command": "it-escalate-pr-gate-deploy", "server": "testing"},
+    "work": {"server": "testing"},
 }
 CONFIG_NAME = "it-dashboard-escalate-bypass"
 TITLE = "IT escalate queue bypass"

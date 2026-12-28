@@ -146,6 +146,8 @@ def complete_payload(
     findings: list[str] | None = None,
     pr_number: int | None = None,
     pr_url: str | None = None,
+    verify_command: str | None = None,
+    deploy_command: str | None = None,
 ) -> dict[str, Any]:
     """A COMPLETE signal: ``output`` is the stage's primary text (the plan /
     summary / PR body / report — what the node stores in its state field).
@@ -153,7 +155,11 @@ def complete_payload(
     clean|findings, test: pass|fail — the machine-read parts, structured
     instead of parsed out of prose); ``pr_number``/``pr_url`` ride along for
     the pr kind (the agent created the PR through the GitHub CLI — the
-    pipeline records them for the merge node / dashboard)."""
+    pipeline records them for the merge node / dashboard); ``verify_command``
+    for the implement kind (the command the verify stage must run) and
+    ``deploy_command`` for the pr kind (the command the deploy stage must
+    run) — the shell stages have NO configured command any more, the agents
+    report them."""
     payload: dict[str, Any] = {
         "status": STATUS_COMPLETE,
         "output": output,
@@ -170,6 +176,10 @@ def complete_payload(
         payload["pr_number"] = pr_number
     if pr_url is not None:
         payload["pr_url"] = pr_url
+    if verify_command is not None:
+        payload["verify_command"] = verify_command
+    if deploy_command is not None:
+        payload["deploy_command"] = deploy_command
     return payload
 
 

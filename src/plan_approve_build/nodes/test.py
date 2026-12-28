@@ -2,11 +2,11 @@
 
 The agent works in the issue's OWN worktree on the testing server (created by
 ``ensure_worktree(role="test")`` — fetched from origin, already on the issue
-branch), boots the system from it (repo override (Settings) -> ``work.command``
--> its own judgement), and tests the change as an INTEGRATION and REGRESSION
-tester — the unit CI already ran in the verify stage (its command + exit code
-ride the prompt as ``<ci_evidence>``: the gap audit's reference, not a verdict
-to re-litigate).
+branch), boots the system from it BY ITS OWN JUDGEMENT (no boot command is
+configured or injected any more — the agent works it out from the repo), and
+tests the change as an INTEGRATION and REGRESSION tester — the unit CI
+already ran in the verify stage (its command + exit code ride the prompt as
+``<ci_evidence>``: the gap audit's reference, not a verdict to re-litigate).
 
 It is also a TEST AUTHOR and COVERAGE AUDITOR: it runs the repo's ENTIRE
 inherited live suite plus its diff-derived checklist against the booted
@@ -45,7 +45,6 @@ from plan_approve_build.nodes.agents import (
     issue_start_ref,
     load_full_output,
     permissions_for,
-    repo_command,
     run_stage_agent,
     tail,
     work_node,
@@ -101,12 +100,8 @@ def make_test_node(
         resolved = {**state, **(wt_updates or {})}
         base_ref = issue_start_ref(test_client, services, resolved, directory)
 
-        # Boot command resolution: repo override (Settings) -> work.command
-        # -> unset (the agent works it out from the repo).
-        boot_command = repo_command(services, state, "test") or work.command
-        command_section = ""
-        if boot_command:
-            command_section = f"\n<boot_command>\nRun: {boot_command}\n</boot_command>\n"
+        # No boot command any more: the agent works out how to boot the
+        # system from the repo itself (the prompt says so).
 
         feedback = prompts.feedback_section(
             state.get("feedback"), "feedback to address"
@@ -123,7 +118,6 @@ def make_test_node(
             or "(no implement summary)",
             branch=branch,
             base=base_ref,
-            command_section=command_section,
             ci_evidence_section=_ci_evidence_section(
                 state, services, thread_id, verify_stage_id
             ),

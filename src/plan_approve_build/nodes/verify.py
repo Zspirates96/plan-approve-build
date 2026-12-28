@@ -1,12 +1,15 @@
 """VERIFY stage — plain CI: a shell command on the dev server, no agent.
 
 README: "Verification is plain CI/CD today — exit code and raw output are
-the evidence." The command runs in the issue's worktree, resolved as
-repo override (Settings) -> ``work.command`` -> ``make test`` — through a
-tracked OpenCode session (``run_stage_shell``), so the command and its live
-progress are visible in the web UI like any agent stage's. Red CI
-bounces back to the implement stage with the output appended — through
-MAX_ROUNDS attempts; a failure beyond that cap escalates.
+the evidence." The command runs in the issue's worktree — the command the
+IMPLEMENT agent reported (``verify_command_hint``: its implement_submit
+``verify_command``; an escalation retry's ``retry_command`` beats it) —
+through a tracked OpenCode session (``run_stage_shell``), so the command
+and its live progress are visible in the web UI like any agent stage's.
+No command is configured anywhere any more: a missing command fails the
+stage into the escalation point instead of guessing. Red CI bounces back
+to the implement stage with the output appended — through MAX_ROUNDS
+attempts; a failure beyond that cap escalates.
 """
 
 from __future__ import annotations
@@ -17,7 +20,6 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     effective_shell_timeout,
     ensure_worktree,
-    repo_command,
     run_stage_shell,
     store_full_output,
     tail,
@@ -27,7 +29,6 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import WorkSettings
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
-DEFAULT_VERIFY_COMMAND = "make test"
 # The state field is the dashboard's MINIMIZED output — a short preview tail
 # (matching FEEDBACK_TRUNCATE_CHARS): the FULL command output goes to the
 # store side item (store_full_output), which the panel lazy-loads on expand.
@@ -63,15 +64,21 @@ def make_verify_node(
         # branch's head — there is nothing for the pipeline to sync.
 
         # Command resolution: an escalation retry's explicit command
-        # (``retry_command``) -> repo override (Settings) -> work.command ->
-        # the built-in default. The resolved command is what the evidence
-        # (verify_command + the store side item) shows.
-        command = (
-            state.get("retry_command")
-            or repo_command(services, state, "verify")
-            or work.command
-            or DEFAULT_VERIFY_COMMAND
-        )
+        # (``retry_command``) -> the command the implement agent reported
+        # (``verify_command_hint``). No configured command, no built-in
+        # default: a missing command fails the stage into the escalation
+        # point. The resolved command is what the evidence (verify_command
+        # + the store side item) shows.
+        command = (state.get("retry_command") or "").strip() or (
+            state.get("verify_command_hint") or ""
+        ).strip()
+        if not command:
+            raise RuntimeError(
+                "no verify command available: the implement stage did not "
+                "report one (its implement_submit carries verify_command) — "
+                "re-run the implement stage, or set a command for the retry "
+                "on the escalation card"
+            )
         cwd = work.cwd or worktree
         # Runs in a tracked OpenCode session (no agent — the session exists so
         # the command + its progress are visible in the web UI); the session

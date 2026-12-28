@@ -279,6 +279,16 @@ class Stack:
         )
         assert r.status_code == 200, r.text
 
+    def mock_bus(self, **commands) -> None:
+        """Script the commands the mocked implement/pr agents REPORT with
+        their submit tools (the shell stages have no configured command any
+        more): ``mock_bus(verify_command="make ci")`` and/or
+        ``mock_bus(deploy_command="make deploy")``. The values replace the
+        bus defaults until ``/_mock/reset`` restores them; ``None`` clears
+        one (the shell stage then escalates loudly — no default it can run)."""
+        r = self.client.post(f"{self.mock_url}/_mock/bus", json=commands)
+        assert r.status_code == 200, r.text
+
     # -- threads / runs ----------------------------------------------------------
 
     def create_thread(self, thread_id: str | None = None) -> str:
@@ -306,9 +316,14 @@ class Stack:
         repo: str = REPO,
         config_name: str | None = None,
         config: dict | None = None,
+        extra_input: dict | None = None,
     ) -> None:
         """Pin a config (if given) and run the thread until its first
-        interrupt (the Agent Protocol's runs/wait blocks until then)."""
+        interrupt (the Agent Protocol's runs/wait blocks until then).
+        ``extra_input`` seeds additional initial-state values — e.g. the
+        command hints the agents report (``verify_command_hint`` /
+        ``deploy_command_hint``): a graph without the reporting stage never
+        gets them from a run."""
         if config_name is not None:
             assert config is not None, "config snapshot required for pinning"
             self.store_put(["pipeline", "pins"], thread_id, {"name": config_name, "config": config})
@@ -323,6 +338,7 @@ class Stack:
                 "feedback": None,
                 "round": 0,
                 "status": "planning",
+                **(extra_input or {}),
             },
         }
         self._runs_wait(thread_id, payload)

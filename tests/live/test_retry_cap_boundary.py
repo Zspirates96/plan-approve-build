@@ -46,7 +46,9 @@ from tests.live.conftest import dashboard_gate
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
 IMPLEMENT_STAGE = {"id": "implement", "kind": "implement"}
-VERIFY_STAGE = {"id": "verify", "kind": "verify", "work": {"command": "make test"}}
+# No configured command: the implement agent REPORTS it with its submit (the
+# mock bus defaults to "make test" — what the shell script below keys on).
+VERIFY_STAGE = {"id": "verify", "kind": "verify"}
 
 CONFIG_NAME = "it-retry-cap-boundary"
 

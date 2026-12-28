@@ -26,7 +26,7 @@ suite's defining property: `uv run pytest` stays green server-free.
 | File | What it pins |
 | --- | --- |
 | `tests/test_graph.py` | The orchestration machinery — `MemorySaver` checkpointer + mocked OpenCode/GitHub: approve/reject loops, the pr gate, escalation decisions, the automatic loops + caps, the MCP signal bus + Redis wake-up, shell-stage sessions, crash recovery, the deploy sync, worktree naming/cleanup, the permission fence, prompt overrides, model resolution |
-| `tests/test_pipeline.py` | Schema + compiler + factory: config validation, merge-node wiring, per-repo command overrides, services loading, the pin lifecycle |
+| `tests/test_pipeline.py` | Schema + compiler + factory: config validation, merge-node wiring, agent-reported shell commands, services loading, the pin lifecycle |
 | `tests/test_queue.py` | The FIFO dispatcher tick-by-tick over `httpx.MockTransport`: ordering, slots, concurrency, pause, poison pills, the zombie sweep, the agent-error pass |
 | `tests/test_mcp_server.py` | The pipeline MCP server: registry resolution, kind validation, the one-shot guard, the publisher, the bearer auth, tool schemas/descriptions |
 | `tests/test_auto_model.py` | The `"auto"` model sentinel: in-use + availability probes, even-split fallback |
@@ -62,9 +62,9 @@ server-gated integration file (skips when `LANGGRAPH_URL` is unreachable).
   the source.
 - **No CI workflow in this repo** (no `.github/`) — the live suite runs only
   when a human boots the gated stack; nothing runs it on push. (The verify
-  stage's default command is `make test`, and this repo has no `Makefile` —
-  the repo-commands override on Settings supplies the real one; a committed
-  CI workflow for this repo is itself part of the gap.)
+  stage runs the command the implement agent REPORTS for the repo — nothing
+  is configured or defaulted any more, and this repo has no committed CI to
+  point at; a committed CI workflow for this repo is itself part of the gap.)
 - **No executed agent-contract tests** — prompt templates' contract variables
   (`{branch}`, `{base_ref}`, the report contract), the permission-tier ORDER
   (catch-all push deny BEFORE the branch allows), and the MCP tool schemas

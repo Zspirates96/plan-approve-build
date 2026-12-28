@@ -364,17 +364,25 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         )
 
     @server.tool()
-    async def implement_submit(summary: str, ctx: Context) -> str:
+    async def implement_submit(summary: str, verify_command: str, ctx: Context) -> str:
         """Submit the IMPLEMENTATION result.
-        Signature: `implement_submit(summary: string)` — `summary` briefly describes
-        what changed. Commit and push before calling. Call ONCE. Only the FIRST
-        submission is recorded; later submissions are refused (NOT RECORDED). If the
-        recorded result is wrong, call `report_error`."""
+        Signature: `implement_submit(summary: string, verify_command: string)` —
+        `summary` briefly describes what changed; `verify_command` is the command
+        the VERIFY stage must run to test this repository (its unit-test / CI
+        command, e.g. "make test" or "pytest -q"). Commit and push before calling.
+        Call ONCE. Only the FIRST submission is recorded; later submissions are
+        refused (NOT RECORDED). If the recorded result is wrong, call `report_error`."""
+        if not (verify_command or "").strip():
+            return (
+                "NOT RECORDED — `verify_command` must not be empty: report the "
+                "repository's unit-test / CI command (the command the verify "
+                "stage should run). Resubmit with both arguments."
+            )
         return await _submit(
             store,
             _session_id(ctx),
             "implement_submit",
-            complete_payload(summary),
+            complete_payload(summary, verify_command=verify_command.strip()),
             publisher,
         )
 
@@ -423,21 +431,35 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
     @server.tool()
     async def pr_submit(
         body: str,
+        deploy_command: str,
         pr_number: int | None = None,
         pr_url: str | None = None,
         ctx: Context = None,  # type: ignore[assignment]  # SDK-injected by annotation
     ) -> str:
         """Submit the PULL REQUEST result.
-        Signature: `pr_submit(body: string, pr_number: int|null, pr_url: string|null)`
-        — `body` is the PR markdown; `pr_number` and `pr_url` identify the created PR.
-        Conflict-resolution runs may send only `body`. Call ONCE. Only the FIRST
-        submission is recorded; later submissions are refused (NOT RECORDED). If the
-        recorded result is wrong, call `report_error`."""
+        Signature: `pr_submit(body: string, deploy_command: string, pr_number: int|null, pr_url: string|null)`
+        — `body` is the PR markdown; `deploy_command` is the command the DEPLOY
+        stage must run for this repository (e.g. "make deploy"); `pr_number` and
+        `pr_url` identify the created PR. Conflict-resolution runs may omit
+        `pr_number`/`pr_url` but MUST still report `deploy_command`. Call ONCE.
+        Only the FIRST submission is recorded; later submissions are refused
+        (NOT RECORDED). If the recorded result is wrong, call `report_error`."""
+        if not (deploy_command or "").strip():
+            return (
+                "NOT RECORDED — `deploy_command` must not be empty: report the "
+                "repository's deploy command (the command the deploy stage "
+                "should run). Resubmit with it."
+            )
         return await _submit(
             store,
             _session_id(ctx),
             "pr_submit",
-            complete_payload(body, pr_number=pr_number, pr_url=pr_url),
+            complete_payload(
+                body,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                deploy_command=deploy_command.strip(),
+            ),
             publisher,
         )
 

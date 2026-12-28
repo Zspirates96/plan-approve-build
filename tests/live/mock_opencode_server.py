@@ -46,6 +46,13 @@ the OpenCode API) drive the tests:
   single-threaded mock for its duration — only script it when nothing
   else needs the mock during the window (the tests that do own the mock
   exclusively).
+- ``POST /_mock/bus``   — ``{"verify_command": str|null, "deploy_command":
+  str|null}``: scripts the commands the mocked implement/pr agents REPORT
+  with their submit tools (the shell stages have no configured command any
+  more — the nodes run exactly what the agents report). A key carrying
+  ``null`` clears it (the shell stage then escalates loudly); keys the body
+  omits keep their value; ``/_mock/reset`` restores the defaults ("make
+  test" / "deploy-demo"). 400s when the bus is off (no ``--stack-url``).
 - ``POST /_mock/fail``  — ``{"prompts": N, "shells": M}``: the next N agent
   prompts (or N session-shell commands) die like a crashed OpenCode server
   (hard-failure / stage_error escalation tests); the per-test reset zeroes both.
@@ -256,6 +263,16 @@ class MockServerApp:
             # The registered model list GET /api/model answers (the Settings
             # page's checkbox source):
             "models": [dict(x) for x in m.models],
+            # The commands the mocked agents report (the signal bus's
+            # defaults — /_mock/bus scripts them; null when the bus is off):
+            "bus_commands": (
+                {
+                    "verify_command": m.signal_bus.verify_command,
+                    "deploy_command": m.signal_bus.deploy_command,
+                }
+                if m.signal_bus is not None
+                else None
+            ),
         }
 
     def _reset(self) -> None:
@@ -294,6 +311,12 @@ class MockServerApp:
         # The registered model list (GET /api/model): reset to empty so a
         # previous test's scripted model set never leaks into the next.
         m.models = []
+        # The signal bus's reported commands (what the mocked implement/pr
+        # agents submit) reset to the defaults: a test that scripted a
+        # custom one via /_mock/bus never leaks it into the next.
+        if m.signal_bus is not None:
+            m.signal_bus.verify_command = "make test"
+            m.signal_bus.deploy_command = "deploy-demo"
         m.respond = None
         m.shell_handler = None
         self.rules = []
@@ -462,6 +485,41 @@ class MockServerApp:
                 self.mock.shell_handler = None
             await self._send_json(send, 200, {"ok": True, "rules": len(rules)})
             return
+        if path == "/_mock/bus" and method == "POST":
+            # The commands the mocked implement/pr agents REPORT with their
+            # submit tools (the shell stages have no configured command any
+            # more): scripts the signal bus's defaults. A key carrying
+            # ``null`` clears it (the shell stage then escalates loudly);
+            # keys the body omits keep their value. ``/_mock/reset``
+            # restores the defaults.
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            if self.mock.signal_bus is None:
+                await self._send_json(
+                    send,
+                    400,
+                    {"error": "no signal bus (the server started without --stack-url)"},
+                )
+                return
+            for key in ("verify_command", "deploy_command"):
+                if key in payload:
+                    value = payload[key]
+                    setattr(self.mock.signal_bus, key, None if value is None else str(value))
+            bus = self.mock.signal_bus
+            await self._send_json(
+                send,
+                200,
+                {
+                    "ok": True,
+                    "verify_command": bus.verify_command,
+                    "deploy_command": bus.deploy_command,
+                },
+            )
+            return
 
         # OpenCode API — delegate to the mock (same routing the unit
         # suite exercises, over real HTTP).
@@ -532,7 +590,11 @@ def main() -> None:
     args = parser.parse_args()
     mock = MockOpenCode(project_dir=args.project_dir)
     if args.stack_url:
-        mock.on_prompt = build_signal_bus(args.stack_url).report
+        bus = build_signal_bus(args.stack_url)
+        # Keep the bus reference: the /_mock/bus control scripts the
+        # commands the mocked agents report through it.
+        mock.signal_bus = bus
+        mock.on_prompt = bus.report
     else:
         print(
             "WARNING: no --stack-url — the signal bus is OFF; agent stages "

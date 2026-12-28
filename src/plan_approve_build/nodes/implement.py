@@ -79,7 +79,7 @@ def make_implement_node(
             "your implementation was sent back",
             prompts.feedback_section(state.get("feedback"), "feedback to address"),
         )
-        text, _signal, sess = run_stage_agent(
+        text, signal, sess = run_stage_agent(
             state,
             services,
             role="dev",
@@ -127,6 +127,14 @@ def make_implement_node(
         commit_url = head_commit_url(services, state, client, worktree)
 
         status = "awaiting_gate" if next_is_gate else "running"
+        # The verify command the agent REPORTED (its MCP signal — the
+        # implement prompt asks for it): the verify node runs it. Written
+        # only when the signal carries one, so a retry that somehow reports
+        # without it never clears the hint an earlier round left.
+        hint_updates: dict = {}
+        proposed = (signal.get("verify_command") or "").strip()
+        if proposed:
+            hint_updates["verify_command_hint"] = proposed
         return {
             "feedback": None,
             "status": status,
@@ -134,6 +142,7 @@ def make_implement_node(
             # prompt asks for it); the panel renders it verbatim.
             "implement_summary": text,
             "implement_commit_url": commit_url,
+            **hint_updates,
             "attempts": bump_attempts(state, stage_id),
             **wt_updates,
             **sess,

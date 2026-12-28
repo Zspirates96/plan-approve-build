@@ -245,6 +245,9 @@ def test_running_node_shows_started_and_the_marker_lifecycle(stack, browser_page
                     "issue": "Running-window seed: a deploy stage in flight.",
                     "repo": "demo",
                     "target_branch": "main",
+                    # No pr stage in this config: seed the deploy command
+                    # the pr agent reports (the deploy node runs exactly it).
+                    "deploy_command_hint": RUN_CMD,
                     "plan": "",
                     "gate": None,
                     "feedback": None,
@@ -261,7 +264,7 @@ def test_running_node_shows_started_and_the_marker_lifecycle(stack, browser_page
                 {
                     "id": "deploy",
                     "kind": "deploy",
-                    "work": {"command": RUN_CMD, "server": "testing"},
+                    "work": {"server": "testing"},
                 }
             ],
         }

@@ -105,7 +105,7 @@ Implement the plan.
 - Do not create a pull request.
 
 ## Report
-Call the `pipeline` MCP server's `implement_submit` tool (`pipeline_implement_submit`) with a short summary of what changed as `summary`. The tool call is the stage result. Call it once, then stop."""
+Call the `pipeline` MCP server's `implement_submit` tool (`pipeline_implement_submit`) with a short summary of what changed as `summary`, and the command the VERIFY stage should run to test this repository (its unit-test / CI command, e.g. ``make test`` or ``pytest -q``) as `verify_command`. The tool call is the stage result. Call it once, then stop."""
 
 _REVIEW_CONTRACT = """## Report
 Call the `pipeline` MCP server's `review_submit` tool (`pipeline_review_submit`) with:
@@ -182,7 +182,7 @@ The provisioned worktree starts on the repository's default branch. Run ``git fe
 <implement_summary>
 {implement_summary}
 </implement_summary>
-{command_section}{ci_evidence_section}{feedback_section}{previous_failures_section}
+{ci_evidence_section}{feedback_section}{previous_failures_section}
 
 ## Task
 Start from ``git diff {base}...HEAD`` — not bound by it — and probe end-to-end behavior a running system exposes. Use the attached CI evidence when present to audit uncovered risk. Keep every test worth keeping in the repository.
@@ -197,7 +197,7 @@ Start from ``git diff {base}...HEAD`` — not bound by it — and probe end-to-e
 - On a re-run, address attached findings and feedback, then re-run everything against the current head.
 
 ## Execution
-Read the diff first. A docs-only change needs no boot: report "pass" with a note. Otherwise boot from this worktree, pick a free port, and probe. Use the configured boot command when provided. Report evidence for every check; a check that could not run is a FAILURE.
+Read the diff first. A docs-only change needs no boot: report "pass" with a note. Otherwise boot from this worktree, pick a free port, and probe. Report evidence for every check; a check that could not run is a FAILURE.
 
 ## Report
 Call the `pipeline` MCP server's `test_submit` tool (`pipeline_test_submit`) with:
@@ -243,7 +243,7 @@ Testing: {test_summary}
 8. Create the PR with ``gh pr create`` against {target_ref}, using the title above.
 
 ## Report
-Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with the body as `body`, PR number as `pr_number`, and PR URL as `pr_url`. The tool call is the stage result. Call it once, then stop."""
+Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with the body as `body`, PR number as `pr_number`, PR URL as `pr_url`, and this repository's deploy command (the command the DEPLOY stage should run, e.g. ``make deploy``) as `deploy_command`. The tool call is the stage result. Call it once, then stop."""
 
 # Keep "merge conflicts" for tests/mock_opencode.py's conflict responder.
 REDO_SYNC = """You are being re-run: merge conflicts remain or the target moved.
@@ -254,7 +254,7 @@ REDO_SYNC = """You are being re-run: merge conflicts remain or the target moved.
 2. Merge {target_ref}; resolve every conflict.
 3. If code changed, run the FULL test suite, fix failures, and commit fixes.
 4. Push with ``git push --force-with-lease origin {branch}``; issue branch ONLY.
-5. Call `pr_submit` (`pipeline_pr_submit`) with a short summary of what you resolved as `body`. Then stop."""
+5. Call `pr_submit` (`pipeline_pr_submit`) with a short summary of what you resolved as `body` and the repository's deploy command as `deploy_command`. Then stop."""
 
 FINISH_INTERRUPTED = """Your previous turn was cut short: the worktree is MID-{operation}.
 {feedback_section}
@@ -264,9 +264,7 @@ Finish the {operation}: resolve remaining conflicts and complete it with ``git -
 
 Push with ``git push --force-with-lease origin {branch}``; issue branch ONLY.
 
-If a PR already exists, call `pr_submit` (`pipeline_pr_submit`) with a short resolution summary as `body`. Otherwise create the PR against {target_ref} with ``gh pr create``, then call `pr_submit` with `body`, `pr_number`, and `pr_url`. Then stop."""
-
-DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
+If a PR already exists, call `pr_submit` (`pipeline_pr_submit`) with a short resolution summary as `body` and the repository's deploy command as `deploy_command`. Otherwise create the PR against {target_ref} with ``gh pr create``, then call `pr_submit` with `body`, `pr_number`, `pr_url`, and `deploy_command`. Then stop."""
 
 CONTINUE = """You are being re-run: {reason}.
 {injected_section}

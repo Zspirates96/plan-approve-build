@@ -208,14 +208,14 @@ def seeded(_client: httpx.Client) -> dict:
                         "stages": [
                             {"id": "plan", "kind": "plan"},
                             {"id": "implement", "kind": "implement"},
-                            {"id": "verify", "kind": "verify",
-                             "work": {"command": VERIFY_CMD}},
+                            # Display-only seed: the panel renders the state/
+                            # side-item commands below — the stages never run.
+                            {"id": "verify", "kind": "verify"},
                             {"id": "verify2", "kind": "verify"},
                             {"id": "review", "kind": "review"},
                             {"id": "test", "kind": "test"},
                             {"id": "pr", "kind": "pr"},
-                            {"id": "deploy", "kind": "deploy",
-                             "work": {"command": DEPLOY_CMD}},
+                            {"id": "deploy", "kind": "deploy"},
                         ],
                     },
                 },

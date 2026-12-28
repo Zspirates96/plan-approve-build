@@ -20,7 +20,6 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes.agents import (
     effective_shell_timeout,
     ensure_checkout,
-    repo_command,
     run_stage_shell,
     store_full_output,
     sync_deploy_checkout,
@@ -28,7 +27,6 @@ from plan_approve_build.nodes.agents import (
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
-from plan_approve_build.nodes.prompts import DEPLOY_PLACEHOLDER
 from plan_approve_build.pipeline_schema import WorkSettings
 from plan_approve_build.state import PipelineState
 
@@ -54,15 +52,20 @@ def make_deploy_node(
         role = "test" if work.server == "testing" else "production"
 
         # Command resolution: an escalation retry's explicit command
-        # (``retry_command``) -> repo override (Settings) -> work.command ->
-        # the placeholder. The resolved command is what the evidence
-        # (deploy_command + the store side item) shows.
-        command = (
-            state.get("retry_command")
-            or repo_command(services, state, "deploy")
-            or work.command
-            or DEPLOY_PLACEHOLDER
-        )
+        # (``retry_command``) -> the command the pr agent reported
+        # (``deploy_command_hint``: its pr_submit ``deploy_command``). No
+        # configured command, no placeholder: a missing command fails the
+        # stage into the escalation point. The resolved command is what the
+        # evidence (deploy_command + the store side item) shows.
+        command = (state.get("retry_command") or "").strip() or (
+            state.get("deploy_command_hint") or ""
+        ).strip()
+        if not command:
+            raise RuntimeError(
+                "no deploy command available: the pr stage did not report one "
+                "(its pr_submit carries deploy_command) — re-run the pr stage, "
+                "or set a command for the retry on the escalation card"
+            )
         cwd = work.cwd or ensure_checkout(services, role, state)
         # Ship the target branch's latest code: fetch origin + fast-forward
         # the checkout (a diverged/dirty checkout escalates — never a silent

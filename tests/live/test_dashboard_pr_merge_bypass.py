@@ -44,7 +44,7 @@ GATE_STAGE = {"id": "gate1", "kind": "gate"}
 DEPLOY_STAGE = {
     "id": "ship",
     "kind": "deploy",
-    "work": {"command": "it-pr-merge-bypass-deploy", "server": "testing"},
+    "work": {"server": "testing"},
 }
 CONFIG_NAME = "it-dashboard-pr-merge-bypass"
 TITLE = "IT PR merge queue bypass"

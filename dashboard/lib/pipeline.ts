@@ -32,8 +32,6 @@ export interface WorkSettings {
    * feedback_section and TEST feedback/previous findings); they interpolate
    * when present. Keep the stage's reporting-tool contract. */
   prompt?: string;
-  /** verify: CI command; deploy: deploy command; test: boot command. */
-  command?: string;
   /** verify/deploy: working directory. */
   cwd?: string;
   /** review: parallel reviewer count. */

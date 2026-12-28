@@ -61,9 +61,11 @@ PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
 IMPLEMENT_STAGE = {"id": "implement", "kind": "implement"}
 # A distinctive CI command: the mock's default git plumbing never matches it,
-# so every session-shell hit on it is the verify stage's round.
+# so every session-shell hit on it is the verify stage's round. The command
+# is what the implement agent REPORTS with its submit (nothing is configured
+# any more) — the tests script it through stack.mock_bus.
 VERIFY_COMMAND = "make prefill-ci"
-VERIFY_STAGE = {"id": "verify", "kind": "verify", "work": {"command": VERIFY_COMMAND}}
+VERIFY_STAGE = {"id": "verify", "kind": "verify"}
 
 CONFIG_NAME = "it-esc-card-prefill"
 
@@ -192,6 +194,9 @@ def test_escalation_card_prefills_the_recorded_retry_command(page, stack):
     try:
         assert stack.interrupt_kind(tid) == "gate1"
         stack.mock_shell_script([FAIL_SHELL])
+        # The implement agent reports THIS verify command (the bus default
+        # would be "make test" — the scripted CI rule keys on VERIFY_COMMAND).
+        stack.mock_bus(verify_command=VERIFY_COMMAND)
 
         # Approve WITHOUT blocking (the queue worker's dispatch shape): the
         # run advances through the bounce loop on its own, and the test must

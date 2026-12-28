@@ -537,13 +537,17 @@ Field meanings: `model` (`"provider/model-id"` or `{providerID, id}`; the
 `pipeline/meta` `models`, see `opencode/auto_model.py`; unset → the server
 default), `prompt` (override the hardcoded
 template — contract variables still interpolate; see
-[§8](#8-opencode-integration-layer)), `command` (verify: CI, default
-`make test`; deploy: the deploy command; test: the boot command — each
-resolved **repo override (Settings → Repo commands,
-`pipeline/repo_commands`) → this field → the built-in default**, so a
-repo-specific command beats the config's), `cwd`,
+[§8](#8-opencode-integration-layer)), `cwd` (verify/deploy working
+directory — the issue worktree on dev, the server's directory elsewhere),
 `reviewers` (parallel read-only reviewers, default 1), `server`
-(deploy target: `testing`/`production`, default production). The pr
+(deploy target: `testing`/`production`, default production). `command` and
+`timeout` are REMOVED settings: a stored config carrying either still LOADS
+(pydantic ignores the extra field) and the stale value is simply inert. The
+shell stages' commands are no longer configured at all — **the implement
+agent reports the verify command** (`implement_submit` `verify_command`) and
+**the pr agent reports the deploy command** (`pr_submit` `deploy_command`);
+the nodes run exactly what the agents report, and a missing report fails the
+stage into the escalation point (no built-in default, no placeholder). The pr
 stage's old `base` field is REMOVED — the issue's `target_branch` selection
 is authoritative for the PR base (normalized at provisioning; an empty
 selection becomes the detected default, main/master), and a stored config
@@ -757,13 +761,13 @@ and accepts:
 | 1 | `plan` | plan | dev agent | agent reads the repo, writes the plan |
 | 2 | `gate1` | gate | — | reject → the node the human chooses (the only candidate here: `plan`) |
 | 3 | `implement` | implement | dev agent | artifact guard: must have committed |
-| 4 | `verify` | verify | dev shell (`make test`) | red → `implement` through `max_rounds`; beyond it, escalate |
+| 4 | `verify` | verify | dev shell (the command the implement agent reports) | red → `implement` through `max_rounds`; beyond it, escalate |
 | 5 | `test` | test | testing agent | integration+regression against the booted system + coverage audit; authors live tests, commits AND pushes them to the issue branch; fail → `implement` through `max_rounds`; beyond it, escalate |
 | 6 | `review` | review | dev agents (read-only) | reviews the implement diff — with the test report (stage 5) injected as **evidence**; findings → `implement` through `max_rounds`; beyond it, escalate |
 | 7 | `gate2` | gate | — | reject → the node the human chooses (any preceding stage; e.g. `implement`) |
-| 8 | `pr` | pr | dev agent | syncs + pushes the branch, creates the PR via `gh`; conflict resolutions return here |
+| 8 | `pr` | pr | dev agent | syncs + pushes the branch, creates the PR via `gh`, reports the repo's deploy command; conflict resolutions return here |
 | 9 | `gate3` | gate | — | the **pr gate** (plain gate): approve → merge → deploy; **skip** → merge → `done` (merge the PR, don't deploy); reject → the node the human chooses; escalate |
-| 10 | `deploy` | deploy | production shell | ALWAYS optional (skippable from gate3); on approve: runs after the merge |
+| 10 | `deploy` | deploy | production shell (the command the pr agent reports) | ALWAYS optional (skippable from gate3); on approve: runs after the merge |
 
 Compiler-internal nodes alongside: `merge` (present because gate3 directly
 follows the `pr` stage), `done`, `escalated`.
@@ -799,7 +803,8 @@ carries its own payload.
 | `plan` | `str` | plan-stage agent output |
 | `test_output` | `str` | test-stage report: verdict, checklist, advisory CI gaps, committed tests, teardown confirmation |
 | `verify_output` | `str` | latest CI output — a SHORT preview tail (the dashboard's minimized output; the FULL output goes to a store side item, [§9](#9-store-layout)) |
-| `verify_command` | `str \| None` | the CI command that ran |
+| `verify_command_hint` | `str \| None` | the verify command the implement agent REPORTED (`implement_submit` `verify_command`) — the verify node runs exactly it (an escalation retry's `retry_command` still beats it); missing → the stage fails into the escalation point (no built-in default) |
+| `verify_command` | `str \| None` | the CI command that ran (panel evidence) |
 | `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (its gap-audit reference; its own unit-suite run only proves its committed tests stayed excluded, never to re-judge CI) |
 | `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
 | `implement_commit_url` | `str \| None` | GitHub URL of the HEAD commit the implement stage pushed (the implement panel's commit link; the pr stage's `pr_url` analogue — None when GitHub is unconfigured or the sha is unavailable) |
@@ -807,6 +812,7 @@ carries its own payload.
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
 | `test_findings` | `list[str]` | failed test checks (empty = pass); each item carries its error code / exit code — broken behaviors and coverage gaps alike — they ride `feedback` into implement when a failure bounces |
 | `pr_number`, `pr_url`, `pr_description` | `int?`, `str?`, `str?` | PR identity + its body as created on GitHub |
+| `deploy_command_hint` | `str?` | the deploy command the pr agent REPORTED (`pr_submit` `deploy_command`) — the deploy node runs exactly it (an escalation retry's `retry_command` still beats it); missing → the stage fails into the escalation point (no placeholder) |
 | `deploy_output`, `deploy_command` | `str?` | deploy evidence — `deploy_output` is a short preview tail (the FULL output goes to a store side item, [§9](#9-store-layout)) |
 | `stage_history` | `dict[str, list[dict]]` | per-stage superseded outputs — a rerun archives the current output here the moment it starts (`{at, run, output}`, capped CHECKPOINT preview + the `run` pointer; the dashboard lazy-loads the run's FULL output from `pipeline/outputs` `<stage_id>#<run>` on expand, the preview being fallback only) |
 
@@ -976,14 +982,19 @@ agent stage.
   of burning CI/review rounds on an empty diff. The guard's reference is the
   branch point: `origin/<base_branch>` when the issue picked one, else the
   detected base. Output:
-  `implement_summary` (the agent's reported summary), `feedback` cleared. The
+  `implement_summary` (the agent's reported summary),
+  `verify_command_hint` (the CI command the agent REPORTS through
+  `implement_submit`'s `verify_command` — the verify node runs exactly it),
+  `feedback` cleared. The
   node also records `implement_commit_url` (`git rev-parse HEAD` →
   `https://github.com/<owner>/<repo>/commit/<sha>`, timeline delta key `commit`)
   — display metadata for the panel's commit link: a missing GitHub config or a
   failing rev-parse yields None, never a failed stage.
 - **verify** (`verify.py:make_verify_node`) — plain CI, **no agent**: a shell
-  command in the worktree, resolved **repo override (Settings → Repo commands)
-  → `work.command` → `make test`**, run **in a tracked OpenCode session**
+  command in the worktree, resolved **the implement agent's REPORTED command
+  (`verify_command_hint`; an escalation retry's `retry_command` beats it)** —
+  nothing is configured and there is no built-in default: a missing report
+  fails the stage into the escalation point. Run **in a tracked OpenCode session**
   (`run_stage_shell` — the session-scoped shell route, so the command and its
   live progress show in the web UI; one session per issue, reused across
   rounds) with the shell-timeout resolution. Exit 0 →
@@ -1033,8 +1044,9 @@ agent stage.
   `<ci_evidence>` (the gap audit's reference — the evidence text prefers the
   store's FULL CI output, capped for the prompt, falling back to the state's
   preview tail). It boots the system from the
-  branch (boot command resolved **repo override → `work.command` → the agent's
-  own judgement**), picks a free port, runs the repo's **entire inherited live
+  branch **by its own judgement** (no boot command is configured or injected
+  any more — the agent works it out from the repo), picks a free port, runs
+  the repo's **entire inherited live
   suite** (the tests earlier testing stages left behind — never a filtered
   subset), plus a checklist derived from the issue/plan + `git diff
   <base>...HEAD` (the issue's base branch — the start ref, strict vs origin;
@@ -1073,10 +1085,12 @@ agent stage.
   (the CLI reads the server's GITHUB_TOKEN env — the token never appears in a
   command text; if `gh` is missing the agent decides: report through the MCP
   error tool, or fall back to the REST API with curl). The agent reports the
-  body + PR number + URL through `pr_submit`; the NODE records them (a
+  body + PR number + URL + the repo's DEPLOY COMMAND through `pr_submit`; the
+  NODE records them (a
   missing number falls back to a find-by-branch lookup — `GitHubClient` stays
   in the pipeline for the merge/close ops only). Output: `pr_number`,
-  `pr_url`, `pr_description`, `pr_outcome: "created"`. A
+  `pr_url`, `pr_description`, `deploy_command_hint` (the deploy stage runs it),
+  `pr_outcome: "created"`. A
   retry of the drafting round RESUMES the session with the short CONTINUE
   continuation carrying the feedback — the full PR template is never
   re-injected (§6's session model applies here too). **An
@@ -1098,8 +1112,9 @@ agent stage.
 - **deploy** (`deploy.py:make_deploy_node`) — shell command on the target
   server (`work.server`: testing/production, default production), run **in a
   tracked OpenCode session** (`run_stage_shell`, like verify), resolved
-  **repo override (Settings → Repo commands) → `work.command` → the
-  built-in placeholder**; cwd defaults
+  **the pr agent's REPORTED command (`deploy_command_hint`; an escalation
+  retry's `retry_command` beats it)** — nothing is configured, no placeholder:
+  a missing report fails the stage into the escalation point; cwd defaults
   the server's repo checkout (NOT synced first — see the §7 trade-offs).
   Non-zero exit → hard failure (escalation); output kept as evidence (short
   preview tail in state, full in the store side item).
@@ -1178,13 +1193,16 @@ goes idle:
 
 - **The tools** (bare names; the OpenCode server is registered as `pipeline`,
   so agents see `pipeline_plan_submit` etc.): `plan_submit(plan)`,
-  `implement_submit(summary)`, `review_submit(verdict: clean|findings,
-  findings: list[str]|None, report)`, `test_submit(verdict: pass|fail,
-  findings, report)`, `pr_submit(body)`, and `report_error(message,
-  kind="fatal")` — allowed for every stage. The unified payload key is
+  `implement_submit(summary, verify_command)`, `review_submit(verdict:
+  clean|findings, findings: list[str]|None, report)`, `test_submit(verdict:
+  pass|fail, findings, report)`, `pr_submit(body, deploy_command, pr_number,
+  pr_url)`, and `report_error(message, kind="fatal")` — allowed for every
+  stage. The unified payload key is
   `output` (the primary text); `verdict`/`findings` are the review/test
-  extras. The contract constants live in `mcp_signals.py` (shared by the
-  server and the prompt templates). A stage reports ONCE per round: its
+  extras, and `verify_command`/`deploy_command` are the implement/pr
+  extras — the commands the agents REPORT for the shell stages (nothing is
+  configured for verify/deploy any more). The contract constants live in
+  `mcp_signals.py` (shared by the server and the prompt templates). A stage reports ONCE per round: its
   FIRST submit is recorded and any later one is refused (`NOT RECORDED`,
   pointing at `report_error` as the escape hatch) — the guard is a
   `submitted_at` stamp the server writes onto the registry entry, reset by
@@ -1729,14 +1747,6 @@ clients through it:
   `agent_timeout` / `shell_timeout` — from `pipeline/meta` (timeout
   resolution, [§6](#6-stage-execution); the legacy `default_timeout` /
   `default_shell_timeout` keys are still read as a fallback).
-- `repo_commands` — `pipeline/repo_commands` → per-repo `RepoCommands`
-  (verify/test/deploy commands) that **beat** the config's `work.command`
-  for that repo (repo-keyed — shared across every config; curated on
-  Settings → Repo commands; loaded via the store's `search` API, so a store
-  double without `search` yields none). Like the defaults above, **not
-  pinned** (pins protect topology/`WorkSettings` only): an edit takes effect
-  from the next node run of in-flight issues. Overrides apply per kind, not
-  per stage id — a config with two verify stages gets the override on both.
 - `store` + `outputs_ns` / `sessions_ns` — pre-scoped namespaces for the
   shell-output side items and session tracking (unset in tests → writes skipped).
 - `user_id` + `signals_ns` / `mcp_registry_ns` + `signal_poll_interval` — the
@@ -1782,8 +1792,8 @@ that).
 ### Prompts (`nodes/prompts.py`)
 
 Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `PLAN_REVIEW`,
-`TEST`, `PR`, `REDO_SYNC`, `FINISH_INTERRUPTED`, `CONTINUE`,
-`DEPLOY_PLACEHOLDER`) are part of the engine, not the topology.
+`TEST`, `PR`, `REDO_SYNC`, `FINISH_INTERRUPTED`, `CONTINUE`) are part of
+the engine, not the topology.
 `work.prompt` overrides a stage template through
 `render(override, default, **variables)`. Variables interpolate when present;
 unused variables are ignored. An override with braces that make `str.format`
@@ -1797,7 +1807,7 @@ The node supplies this variable contract:
   `test_evidence_section`. PLAN_REVIEW uses `base_ref` / `target_ref` instead of
   `branch` / `base`.
 - TEST: `issue`, `plan`, `implement_summary`, `branch`, `base`, optional
-  `command_section` and `ci_evidence_section`, plus `feedback_section` and
+  `ci_evidence_section`, plus `feedback_section` and
   `previous_failures_section`.
 - PR: `issue`, `plan`, `implement_summary`, `title`, `base_ref`, `target_ref`,
   `branch`, `verify_summary`, `review_summary`, `test_summary`, and
@@ -1885,7 +1895,6 @@ reference for where everything lives.
 | `pipeline/meta` | `agent_timeout` | `{"seconds": n}` — default wait cap for agent stages (unset → 7200s = 2h; the legacy `default_timeout` key is still read as a fallback) |
 | `pipeline/meta` | `shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) (unset → 1800s = 30min; the legacy `default_shell_timeout` key is still read as a fallback) |
 | `pipeline/meta` | `repos` | `{"names": [...]}` — the repos curated on Settings → issue picker repos (read by the dashboard's new-issue page only; the graph never reads it) |
-| `pipeline/repo_commands` | `<repo name>` | `{"verify", "test", "deploy"}` — per-repo command overrides curated on Settings → Repo commands; each beats the config's `work.command` for that repo (keyed by the repo basename — legacy slash paths match; empty/null field = fall back). Repo-keyed, shared across configs; **not pinned** — an edit takes effect from the next node run |
 | `pipeline/meta` | `models` | `{"models": [...]}` — the ORDERED auto-model priority list curated on Settings (first = most priority): the system picks from it whenever a stage's `work.model` is the `"auto"` sentinel (`opencode/auto_model.py`); the dashboard's pickers read the same list to offer "auto" + the curated models |
 | `pipeline/meta` | `queue_concurrency` | `{"concurrency": n}` — how many issues the queue dispatcher runs at once (Settings → Queue; missing/malformed → 1; the graph never reads it) |
 | `pipeline/meta` | `queue_paused` | `{"paused": true}` — the dispatcher's pause flag (the Issues page queue section's "Stop queue" / "Start queue" AND the thread page's decision-registered banner toggle — changing a registered decision requires the stopped queue, issue #46; missing/malformed → not paused; while paused the worker dispatches nothing; the graph never reads it) |
@@ -2010,7 +2019,7 @@ Pages and the store namespaces they edit:
 | `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed — each entry lazy-loads the run's FULL output from its `pipeline/outputs` store side item on expand and shows it directly, un-truncated, the inline preview being fallback only; every panel whose stage has a tracked session - agent stages AND verify/deploy - carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note-and-destination — the human picks the node the rejection goes to, mandatory), escalation card (retry / restart / rewrite / mark done / cancel), Stop button, minimized/full shell output toggle (lazy-loaded from the store side item), live SSE timeline; the metadata strip shows the model currently in use (live tracking item first, completed `stage_models` second, pin fallback last) and the degraded-load banner offers an Apply & dismiss model picker plus a 60s active-session re-check. A **draft** issue shows a "Not started" banner with the **Start** button — Start **enqueues** the issue (status → `queued` + a `pipeline/queue` item; no run yet — the queue worker starts it, see [Issue queue](#issue-queue)); a **queued** issue shows its queue position ("In queue — position N of M") plus a **Start now** override that starts the run immediately, bypassing the queue; a **paused** issue (gate/escalation) whose decision was made shows a neutral "Decision registered: <action> — queued at position N of M" receipt carrying the **Stop queue / Start queue** toggle (the decision re-queued the thread at the top; the gate/escalation warning treatment is dropped because no human action is pending; CHANGING the registered decision requires the queue to be stopped first — issue #46: `decide()` refuses the overwrite while the queue runs because a dispatcher tick can consume the item on any tick and bury the change silently, the banner's toggle stops the queue right where the decision lives, and a rare in-flight tick that consumes the OLD decision between the pause and the change is SURFACED by a best-effort post-write check — never claimed as a clean "Decision changed" — see [Issue queue](#issue-queue)). New timeline events toast as nodes finish (history seeds silently); "needs your attention" entries toast once when they newly appear on `/issues`. Most NON-TERMINAL decisions (gate reject; escalation continue/restart) RE-QUEUE the thread at the top instead of resuming directly (one DECISION item — order 0 + the resume payload; the worker dispatches it, concurrency respected); PR-gate merge-triggering decisions (approve / skip plus the legacy merge aliases) AND the gate card's Escalate decision resume immediately and write no DECISION item — a stale item is deleted best-effort first; an escalate resume carries no agent compute, it only moves the issue to the escalation decision point (issue #53) — while a merge conflict still bounces to the PR stage and requires re-approval; TERMINAL decisions (cancel / mark done) keep the immediate resume stream. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed — the terminal path falls back to a **direct close** (same status + cleanup + timeline event via a state update, the fresh checkpoint clears the interrupt, mirroring the pipeline page's cancel-on-config-delete); a stranded thread's queued decision is pruned by the worker with a loud log | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, `pipeline/model_warnings`, pins, `pipeline/queue`); most non-terminal gate/escalation decisions write a DECISION item to `pipeline/queue` (order 0 + the resume payload — the worker resumes the thread); PR-gate merge decisions, gate-escalate resumes, and terminal decisions / stops go out as run commands (the merge/escalate bypasses never wait in the queue) — **Stop ALSO writes the thread's HALT marker** (`pipeline/events` → `halt`, status "stopped": a node blocked mid-wait bails at once into the same "stopped" escalation instead of spinning to its stage timeout; best effort — the follow-up run's `stop_request` entry bail remains the authoritative path); **Delete writes the marker (status "deleted") before pulling the worktrees** (the blocked node ends its run — no escalation: the thread is going away) and sweeps the thread's MCP bus items (signals + halt + a registry sweep by `value.thread_id`); enqueue/Start-now/decide/delete touch `pipeline/queue`; the decision-registered banner's Stop/Start queue toggle writes `pipeline/meta` → `queue_paused` (the same flag as the Issues page's queue controls — issue #46) |
 | `/queue` | compatibility redirect to `/issues#waiting`; queue management itself lives on `/issues` (see above). The batched `/api/queue` route joins queue items, the draft index, active candidates, pins, and meta for the consolidated page — display fields from the `pipeline/threads` **thread mirror** like `/api/issues` (parallel searches, no state fan-out; a thread the mirror has no item for falls back to ONE live state read, and a row's `missing` flag comes from thread-search MEMBERSHIP, replacing the old state 404) | reads `pipeline/queue`, `pipeline/drafts`, `pipeline/threads`, `pipeline/pins`, `pipeline/meta` (via `/api/queue`); the redirect itself writes nothing |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them — a thread paused at an interrupt is DELETED instead, its frozen run cannot be finalized — and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
-| `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), the queue section (concurrent-issue limit + how many issues are queued right now), the **auto model priority list** (ordered — the system picks from it for "auto"; "load models" from the dev server) + agent/shell timeouts | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands`; reads `pipeline/queue` (the queued count) |
+| `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, the queue section (concurrent-issue limit + how many issues are queued right now), the **auto model priority list** (ordered — the system picks from it for "auto"; "load models" from the dev server) + agent/shell timeouts | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`; reads `pipeline/queue` (the queued count) |
 
 Other API routes: `/api/login`, `/api/logout`, `/api/github/repos` (the repo
 curation list), `/api/github/test`, `/api/servers/models`, `/api/servers/test`,
@@ -2111,7 +2120,7 @@ server is up, so the suite is green server-free.
 | --- | --- |
 | `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, the reject destination from the DECISION — mandatory, validated against the gate's preceding stages, the archive follows the chosen node, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip merges but skips the deploy — merge, don't ship, including the conflict re-skip / re-approve paths, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + chosen reject destination, rerun archiving, all escalation decisions (retry/restart/rewrite/cancel, feedback carry, preserved attempts on retry — restart is the only decision that clears attempts and resets the workspace IN PLACE: the branch + dev worktree SURVIVE (hard-reset to the fetched start ref + force-pushed), the test worktree is removed, brand-new sessions with the full template, the store-side tracking wiped), the retry classification (`error_class`: an OPENCODE-class
 failure retries an agent stage in a NEW session, github/other + shell stages keep the OLD session — the retry is uniform: the WHOLE node re-runs with the error as feedback), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), the agent-error marker (a cross-stage review report consumed by PR escalates from review and continues there; a gate's escalate merge carries a late report's message + kind + reporting node into the escalation context and consumes it — unchanged without a marker, without caller identity, or without services; an ACTIVE wait bails on it into the standard stage_error escalation; a marker landing before the stage's fresh send is consumed by the clear — the gate-less chain's coverage limit, §6), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming (deterministic `issue/<slug>-<number>`) / self-heal (a worktree-held branch is REUSED, an unheld leftover is RESET to the base) / ref priority (`issue_start_ref`: base → target → auto), worktree cleanup at terminal states (`done` deletes the worktrees but NEVER the branch; the escalation `cancel` deletes the worktrees + the branch family after force-stopping every session; the terminal `escalated` config stage keeps the open-PR branch guard — an unmerged PR's branch is retained; API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree, restart resets in place), agent-owned git (no token in any session env or command text, the PR created by the agent through gh, the implement agent pushes its own work, provisioning publishes the issue branch, the three-tier permission fence) |
-| `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy-flag tolerance (the `release` flag and the `reject_target` gate setting — ignored, pydantic drops them; topology / the reject decision decide), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
+| `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy-flag tolerance (the `release` flag and the `reject_target` gate setting — ignored, pydantic drops them; topology / the reject decision decide), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, agent-reported shell commands (verify runs the command the implement agent reported — `retry_command` beats it, a missing report escalates; deploy runs the pr agent's reported deploy command — same contract; the test prompt carries no boot-command section), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; manual `order` sorts before the FIFO block (ties break on `enqueued_at`; a malformed order is ignored); FIFO by `enqueued_at` (not creation time); slot accounting (`busy`/`interrupted` + `planning`/`running` hold; `interrupted`+`awaiting_gate`/`escalated` RELEASE theirs — a busy-but-not-caught-up resume mid-flight counts, `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); the DECISION items (a `resume` payload resumes an `escalated`/`awaiting_gate` thread with the card's exact command — never the fresh-start input; a non-decision-point / deleted thread prunes; 409 prunes without bookkeeping; a stranded 400 "Cannot resume" prunes loudly with NO demote; the attempt cap dequeues WITHOUT demoting — the card is the manual retry; a top-of-queue decision dispatches before older FIFO items and still respects concurrency); the platform-kill watchdog (errored-thread zombies in BOTH shapes: the PENDING-TASK kill — issue 13 — gets the escalation write + command-form recovery run re-executing the pending node, with platform-origin error texts tagged honestly — reaper / job timeout, the raw text preserved inside the tag, a genuine error passing through verbatim; the NEXT-LESS lost resume — issue 36, a resume crashed mid-apply having consumed the interrupt without applying its writes: `next` empty, no interrupt, latest run `error` — gets the operator's surgery automated: an `as_node` state write routed to `escalated` by `stage_error` + a checkpoint-only resume run started from the state write's new checkpoint id; node resolution escalation context → `stage_error` → last non-gate/non-terminal timeline node, unresolvable → a loud skip; context-preserving vs full-context-writing variants — no `platform_kill` marker on the repair run; pending interrupt / non-`error` latest run → skip; a failed runs fetch proceeds on the default text (an errored row with NO runs at all too, on the lost default); idempotent across ticks; 409 tolerated; 500 keeps the state write with no retry; a failed repair write never blocks the scan; the checkpoint-id GET fallback when the POST envelope drifts — and NO run on a guessed id when BOTH sources drift; the preserve variant adds a missing `stage_error` back (the router routes on its truthiness); the pending-path zombie likewise proceeds on the default text when its runs fetch fails); the zombie-run sweep (terminal status + frozen `interrupted` run + stale timestamp → the thread is DELETED with its pin/queue/draft items; legit interrupts, fresh timestamps, pending interrupts, busy threads, and draft/queued are never touched; runs while paused; one bad thread never blocks the rest; the scan cap drains a backlog without starving; the zombie is gone before the slot count searches the candidate sets); the agent-error escalation pass (a gate-paused thread with a pending marker is resumed with the gate's escalate decision even when the marker names an earlier reporting stage — the marker stands for the gate's merge and origin attribution; an escalation-decision thread prunes it; a running thread leaves it; terminal/missing threads prune it; a 409 keeps the marker for the next tick; consumed tombstones are pruned; runs while paused; the cap drains a backlog without starving; one bad thread never blocks the rest); and the write surface — the worker writes nothing but queue-item prunes/updates, the demote, and the sweep's thread + item deletions |
 | `tests/test_mcp_server.py` | Unit tests of the **pipeline MCP server** (the Aegra store API faked at the transport level, user-scoping emulated): registry resolution, kind validation (the wrong tool for a stage is rejected; `report_error` is allowed everywhere), the signal writes, the actionable error strings (unregistered session, missing session id, store blip → retry), the event-bus publisher (the poke rides AFTER the store write with the marker's status + stage key; a publish failure never fails the submit; no Redis → publishing is a no-op), the tool SCHEMAS (the SDK `Context` never leaks into a tool's schema), the late-report agent-error marker (a stamped session's `report_error` writes it next to the dead-lettered signal; an unstamped one writes no marker; a marker-write failure answers the retryable error), the tool DESCRIPTIONS (every submit tool's description carries its signature + the one-shot rule; `report_error`'s carries its guard exemption + caller-stage escalation outcome), and the bearer auth middleware (everything but `/health` gated) |

@@ -13,7 +13,7 @@ first run, a snapshot of it) so later edits never disturb in-flight issues.
 Stage kinds map to fixed OpenCode server roles (except ``deploy``, which may
 target the testing or the production server): plan/implement/verify/review/pr
 run on the DEV server, test on the TESTING server, deploy on its configured
-target. Work stages take a ``work`` settings object (model, commands, ...);
+target. Work stages take a ``work`` settings object (model, prompt, ...);
 gates take ``gate`` settings. Two topology-derived rules (no config flag):
 EVERY ``deploy`` stage is OPTIONAL — the gate before it offers a "skip"
 action (at the pr gate skip merges the PR and skips the deploy — merge, don't
@@ -57,15 +57,18 @@ CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 # kind. An old pinned config carrying ``work.timeout`` still LOADS (pydantic
 # ignores the extra field) — the stale value is simply inert. ``work.base``
 # (the removed pr fallback — the issue's ``target_branch`` selection is
-# authoritative now, normalized at provisioning) is inert the same way.
+# authoritative now, normalized at provisioning) is inert the same way, and
+# so is ``work.command`` (the shell stages' commands are no longer a
+# setting: the implement agent reports the verify command and the pr agent
+# the deploy command — see nodes/verify.py / nodes/deploy.py).
 _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
     "plan": frozenset({"model", "prompt"}),
     "implement": frozenset({"model", "prompt"}),
-    "verify": frozenset({"command", "cwd"}),
+    "verify": frozenset({"cwd"}),
     "review": frozenset({"model", "prompt", "reviewers"}),
-    "test": frozenset({"model", "prompt", "command"}),
+    "test": frozenset({"model", "prompt"}),
     "pr": frozenset({"model", "prompt"}),
-    "deploy": frozenset({"command", "cwd", "server"}),
+    "deploy": frozenset({"cwd", "server"}),
 }
 
 
@@ -110,10 +113,6 @@ class WorkSettings(BaseModel):
     # resumed retries use the built-in continuation prompt, while a model-change
     # recreation receives the full rendered prompt.
     prompt: str | None = None
-    # verify: the CI command (default "make test"); deploy: the deploy
-    # command (placeholder until configured); test: the boot command (unset =
-    # the agent works out how to boot the system from the repo).
-    command: str | None = None
     # verify/deploy: working directory (default: the issue worktree on dev,
     # the server's directory elsewhere).
     cwd: str | None = None

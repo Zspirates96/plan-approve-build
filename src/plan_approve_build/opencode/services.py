@@ -22,10 +22,6 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
                           command timeout for SHELL stages (verify/deploy)
                           (unset -> 1800s = 30min). The LEGACY key
                           ``default_shell_timeout`` is still read as a fallback.
-- ``pipeline/repo_commands`` — key ``<repo name>`` -> {"verify", "test",
-                          "deploy"}: per-repo command overrides that BEAT
-                          the config's ``work.command`` (repo-keyed, shared
-                          across configs; curated on the Settings page)
 
 ``client_factory`` / ``github_factory`` exist so tests can wire mock
 transports; production uses the defaults (real HTTP).
@@ -66,45 +62,6 @@ class GitHubConfig:
         return cls(owner=str(owner), token=str(token))
 
 
-@dataclass(frozen=True)
-class RepoCommands:
-    """Per-repo command overrides for the three command-carrying stage kinds
-    (verify / test / deploy), curated on the Settings page
-    (``pipeline/repo_commands`` -> repo name). ``None`` = unset: the stage
-    falls back to the config's ``work.command``, then the built-in default.
-
-    Overrides are NOT pinned (config pins protect topology/``WorkSettings``
-    only) — an edit takes effect from the next run of the node, like the
-    auto-model list/timeouts."""
-
-    verify: str | None = None
-    test: str | None = None
-    deploy: str | None = None
-
-    @classmethod
-    def from_value(cls, value: Any, repo: str) -> "RepoCommands":
-        """Validate a store item's shape (dict of kind -> string-or-null;
-        whitespace-only -> unset). Unknown keys are ignored (forward
-        compatible); malformed entries raise, naming the repo."""
-        if not isinstance(value, dict):
-            raise ValueError(
-                f"repo_commands '{repo}' must be a dict "
-                '{"verify": ..., "test": ..., "deploy": ...}'
-            )
-        out: dict[str, str | None] = {}
-        for kind in ("verify", "test", "deploy"):
-            raw = value.get(kind)
-            if raw is None:
-                out[kind] = None
-            elif isinstance(raw, str):
-                out[kind] = raw.strip() or None
-            else:
-                raise ValueError(
-                    f"repo_commands '{repo}' -> {kind} must be a string or null"
-                )
-        return cls(**out)
-
-
 @dataclass
 class PipelineServices:
     registry: ServerRegistry
@@ -124,14 +81,6 @@ class PipelineServices:
     # (pipeline/meta -> shell_timeout). Unset = the built-in 1800s (30min)
     # default.
     shell_timeout: int | None = None
-    # Per-repo command overrides (pipeline/repo_commands -> <repo name>):
-    # the verify/test/deploy commands that BEAT the config's ``work.command``
-    # for that repo — different repos need different commands, and the
-    # override is repo-keyed (shared across configs, curated on Settings).
-    # Empty = the feature is off (today's behavior: work.command, then the
-    # built-in default). Like the defaults above, NOT pinned: an edit takes
-    # effect from the next run of the node.
-    repo_commands: dict[str, RepoCommands] = field(default_factory=dict)
     # Optional Aegra store + pre-scoped outputs namespace: work stages write
     # their FULL output here as side items (keyed by thread + stage) so the
     # dashboard can offer it — the plain key ``<stage_id>`` is the LATEST run
@@ -291,39 +240,12 @@ class PipelineServices:
             candidate = value.get("seconds") if isinstance(value, dict) else value
             if isinstance(candidate, int) and candidate >= 1:
                 shell_timeout = candidate
-        # Per-repo command overrides (one item per repo). The ASYNC interface
-        # comes first: Aegra injects an AsyncPostgresStore whose SYNC API
-        # raises InvalidStateError when called from the main event loop — and
-        # the graph factory runs there (every state read builds the graph, so
-        # a sync call here 500s the issue page). A store double without
-        # ``asearch`` falls back to sync ``search``; one without either yields
-        # no overrides (the feature degrades to today's behavior). Malformed
-        # ENTRIES still raise.
-        repo_commands: dict[str, RepoCommands] = {}
-        ns = user_scoped(user_id, ("pipeline", "repo_commands"))
-        asearch = getattr(store, "asearch", None)
-        search = getattr(store, "search", None)
-        if callable(asearch):
-            items = await asearch(ns, limit=200) or []
-        elif callable(search):
-            items = search(ns, limit=200) or []
-        else:
-            items = []
-        for item in items:
-            key = getattr(item, "key", None)
-            if not key:
-                continue
-            value = getattr(item, "value", None)
-            if not value:
-                continue  # empty item = no overrides for this repo
-            repo_commands[str(key)] = RepoCommands.from_value(value, str(key))
         return cls(
             registry=registry,
             github=github,
             auto_models=auto_models,
             agent_timeout=agent_timeout,
             shell_timeout=shell_timeout,
-            repo_commands=repo_commands,
             # Shell stages write their FULL output as side items under this
             # (user-scoped) namespace; the dashboard reads them back.
             store=store,

@@ -43,10 +43,13 @@ import httpx
 from tests.live.conftest import STACK_URL as STACK  # noqa: F401  (documented endpoint home)
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
+# The deploy command is what the pr agent REPORTS (nothing is configured any
+# more); these configs have no pr stage, so the tests seed the hint via
+# start()'s extra_input (DEPLOY_SHELL keys on it below).
 DEPLOY_STAGE = {
     "id": "ship",
     "kind": "deploy",
-    "work": {"command": "deploy-demo", "server": "testing"},
+    "work": {"server": "testing"},
 }
 
 DEPLOY_SHELL = {"command_contains": "deploy-demo", "exit": 0, "output": "shipped-live"}
@@ -78,7 +81,13 @@ def test_deploy_always_optional_payload_and_approve_deploys(stack):
     _script_deploy(stack)
     config = stack.put_config("it-prgate-optional", [PLAN_STAGE, {"id": "gate1", "kind": "gate"}, DEPLOY_STAGE])
     tid = stack.create_thread()
-    stack.start(tid, "Deploy always optional", config_name=config["name"], config=config)
+    stack.start(
+        tid,
+        "Deploy always optional",
+        config_name=config["name"],
+        config=config,
+        extra_input={"deploy_command_hint": "deploy-demo"},
+    )
 
     state = stack.state(tid)
     assert state["values"]["status"] == "awaiting_gate"
@@ -143,7 +152,13 @@ def test_legacy_release_flag_config_runs_uniform(stack):
             ],
         )
         tid = stack.create_thread()
-        stack.start(tid, f"Legacy release {legacy_action}", config_name=config["name"], config=config)
+        stack.start(
+            tid,
+            f"Legacy release {legacy_action}",
+            config_name=config["name"],
+            config=config,
+            extra_input={"deploy_command_hint": "deploy-demo"},
+        )
 
         state = stack.state(tid)
         assert state["values"]["status"] == "awaiting_gate", "the legacy-flag config must compile and run"

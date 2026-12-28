@@ -69,6 +69,11 @@ class PipelineState(TypedDict, total=False):
     plan: str  # plan-stage output (agent-written)
     test_output: str  # test-stage report: verdict, checklist, advisory CI gaps, committed tests, teardown
     verify_output: str  # latest CI output (evidence for the PR)
+    # The verify command the IMPLEMENT agent reported (its implement_submit
+    # ``verify_command``): the verify node runs THIS (an escalation retry's
+    # ``retry_command`` still beats it). A missing hint fails the stage into
+    # the escalation point — there is no built-in default any more.
+    verify_command_hint: str | None
     verify_command: str | None  # the CI command verify ran (panel evidence)
     verify_exit: int | None  # the CI command's exit code (the test stage shows
     # it as its gap-audit reference — its own unit-suite run only proves its
@@ -84,6 +89,11 @@ class PipelineState(TypedDict, total=False):
     pr_url: str | None  # GitHub PR URL
     pr_description: str | None  # the PR's body (markdown) as created on GitHub
     deploy_output: str | None  # deploy-stage command output
+    # The deploy command the PR agent reported (its pr_submit
+    # ``deploy_command``): the deploy node runs THIS (an escalation retry's
+    # ``retry_command`` still beats it). A missing hint fails the stage into
+    # the escalation point — there is no placeholder any more.
+    deploy_command_hint: str | None
     deploy_command: str | None  # the deploy command that ran (panel evidence)
     # Per-stage output history: stage_id -> [{"at": iso, "run": int,
     # "output": str, "chars": int, "truncated": bool}, ...] (newest last).

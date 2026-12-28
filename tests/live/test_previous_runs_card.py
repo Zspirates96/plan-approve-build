@@ -370,6 +370,9 @@ def _begin_stale_window(
         # the status as it starts.
         "status": "done",
         "deploy_command": STALE_DEPLOY_CMD,
+        # No pr stage in this config: seed the deploy command the pr agent
+        # reports (the rerun in flight runs exactly it).
+        "deploy_command_hint": STALE_DEPLOY_CMD,
         "deploy_output": STALE_PREVIEW,
         "stage_history": {
             "deploy": [
@@ -397,7 +400,7 @@ def _begin_stale_window(
             {
                 "id": "deploy",
                 "kind": "deploy",
-                "work": {"command": STALE_DEPLOY_CMD, "server": "testing"},
+                "work": {"server": "testing"},
             }
         ],
     }

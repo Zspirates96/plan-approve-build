@@ -140,12 +140,21 @@ def test_verify_stage_error_continue_reuses_the_old_session(stack):
         [
             PLAN_STAGE,
             GATE1,
-            {"id": "verify", "kind": "verify", "work": {"command": "make ci-demo"}},
+            {"id": "verify", "kind": "verify"},
             {"id": "gate2", "kind": "gate"},
         ],
     )
     tid = stack.create_thread()
-    stack.start(tid, "Shell stage keeps its session", config_name=config["name"], config=config)
+    # No implement stage in this config: seed the verify command the
+    # implement agent reports (the shell stage runs exactly it, in the
+    # session this test adopts).
+    stack.start(
+        tid,
+        "Shell stage keeps its session",
+        config_name=config["name"],
+        config=config,
+        extra_input={"verify_command_hint": "make ci-demo"},
+    )
     # Arm BEFORE the approve: the gate1 resume runs the verify stage in the
     # SAME run, so the failure must be live when the command POSTs.
     stack.mock_fail(shells=1)  # the verify command dies server-side

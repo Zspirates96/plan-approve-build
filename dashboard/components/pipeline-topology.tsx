@@ -14,7 +14,7 @@ interface PipelineTopologyProps {
   onAdd: () => void;
   /** Structure-locked baseline config (the README pipeline): no
    * reorder/remove/add — but nodes stay clickable so their settings
-   * (model, timeout, command…) can still be edited. */
+   * (model, prompt, cwd…) can still be edited. */
   readOnly?: boolean;
 }
 
@@ -28,7 +28,6 @@ function stageSummary(stage: StageConfig): string {
     );
   }
   if (w?.prompt) parts.push("prompt override");
-  if (w?.command) parts.push(w.command);
   if (w?.reviewers) parts.push(`${w.reviewers} reviewer${w.reviewers > 1 ? "s" : ""}`);
   if (w?.server) parts.push(`server: ${w.server}`);
   return parts.join(" · ");

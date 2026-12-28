@@ -160,7 +160,8 @@ per issue.
 
 ### Sketch
 
-- **Tool**: extend `implement_submit(summary)` with a `ci_evidence` field —
+- **Tool**: extend `implement_submit(summary, verify_command)` with a
+  `ci_evidence` field —
   `{command, exit, output_tail, ran_at, head_sha}` (structured, machine-read;
   the prose around it stays free-form markdown per the existing contract).
 - **State**: `implement` records it (a new field beside `implement_summary`);
@@ -193,9 +194,9 @@ template is unchanged), dashboard implement panel (render the evidence),
 
 ### Open questions
 
-- Replace or complement? (proposal: complement — verify stays for
-  high-stakes repos via `pipeline/repo_commands`, drops where the team trusts
-  the agent + test stage.)
+- Replace or complement? (proposal: complement — verify stays everywhere,
+  its command being whatever the implement agent reports for the repo, and
+  drops where the team trusts the agent + test stage.)
 - What stops an agent from pasting stale evidence from an earlier HEAD? (the
   `head_sha` check; the node could re-verify `git rev-parse HEAD` matches.)
 - Does the artifact guard (`git rev-list --count` > 0) absorb the role — i.e.

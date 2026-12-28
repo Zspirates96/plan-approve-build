@@ -20,7 +20,7 @@ from plan_approve_build.graph import (
     graph,
     user_scoped,
 )
-from plan_approve_build.opencode.services import PipelineServices, RepoCommands
+from plan_approve_build.opencode.services import PipelineServices
 from plan_approve_build.pipeline_schema import (
     DEFAULT_PIPELINE_CONFIG,
     PipelineConfig,
@@ -154,8 +154,10 @@ def test_default_config_is_the_full_pipeline():
         ),
         # review_target is GONE (the review's subject is derived from the
         # topology) — a known work field of ANOTHER kind still fails loudly
+        # (cwd belongs to verify/deploy; command is no longer a field at all —
+        # the shell stages' commands are agent-reported, see below)
         (
-            {"name": "c", "stages": [{"id": "p", "kind": "plan"}, {"id": "r", "kind": "review", "work": {"command": "x"}}]},
+            {"name": "c", "stages": [{"id": "p", "kind": "plan"}, {"id": "r", "kind": "review", "work": {"cwd": "/x"}}]},
             "cannot set work settings",
         ),
         # a review stage needs a producer to review: a plan or an implement
@@ -241,13 +243,13 @@ def test_work_settings_valid_per_kind():
             "name": "c",
             "stages": [
                 {"id": "p", "kind": "plan"},
-                {"id": "v", "kind": "verify", "work": {"command": "make ci", "cwd": "/x"}},
+                {"id": "v", "kind": "verify", "work": {"cwd": "/x"}},
                 {"id": "r", "kind": "review", "work": {"reviewers": 3, "model": "p/m"}},
-                {"id": "d", "kind": "deploy", "work": {"server": "testing", "command": "make deploy"}},
+                {"id": "d", "kind": "deploy", "work": {"server": "testing"}},
             ],
         }
     )
-    assert config.stages[1].work.command == "make ci"
+    assert config.stages[1].work.cwd == "/x"
     assert config.stages[2].work.reviewers == 3
     assert config.stages[3].work.server == "testing"
 
@@ -280,7 +282,10 @@ def test_work_settings_new_knobs_valid_per_kind():
 def test_old_config_with_work_timeout_still_loads():
     """Timeout consolidation: ``work.timeout`` is gone from the schema, but old
     PINNED configs carry it — pydantic ignores the extra field, so the config
-    loads and the stale value is simply inert (the named defaults apply)."""
+    loads and the stale value is simply inert (the named defaults apply).
+    ``work.command`` is inert the same way: the shell stages' commands are no
+    longer a config setting — the agents report them (implement: the verify
+    command; pr: the deploy command)."""
     config = PipelineConfig.model_validate(
         {
             "name": "legacy",
@@ -292,7 +297,7 @@ def test_old_config_with_work_timeout_still_loads():
     )
     assert config.stages[0].work is not None
     assert not hasattr(config.stages[0].work, "timeout")
-    assert config.stages[1].work.command == "make ci"
+    assert not hasattr(config.stages[1].work, "command")  # inert, like timeout
 
 
 def test_gate_settings_defaults():
@@ -859,63 +864,6 @@ def test_services_load_default_timeout():
     assert loaded.shell_timeout is None
 
 
-def test_services_load_repo_commands():
-    """pipeline/repo_commands -> <repo name> -> {verify, test, deploy}:
-    per-repo command overrides load into the services; whitespace-only
-    entries stay unset; a store double without ``search`` yields none
-    (the feature degrades to today's behavior); malformed entries raise
-    naming the repo."""
-    store = FakeStore(
-        {
-            (_ns(("pipeline", "repo_commands")), "demo"): {
-                "verify": "pytest -q",
-                "test": None,
-                "deploy": "   ",
-            },
-            (_ns(("pipeline", "repo_commands")), "other"): {"verify": "make ci"},
-        }
-    )
-    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
-    assert services.repo_commands["demo"].verify == "pytest -q"
-    assert services.repo_commands["demo"].test is None
-    assert services.repo_commands["demo"].deploy is None  # whitespace -> unset
-    assert services.repo_commands["other"].verify == "make ci"
-    assert services.repo_commands["other"].test is None
-
-    # Empty store -> the feature is off (today's behavior).
-    empty = asyncio.run(PipelineServices.from_store(FakeStore(), "anonymous"))
-    assert empty.repo_commands == {}
-
-    # A store double without search (older test doubles) -> no overrides.
-    class NoSearchStore(FakeStore):
-        search = None
-
-    no_search = asyncio.run(PipelineServices.from_store(NoSearchStore(), "anonymous"))
-    assert no_search.repo_commands == {}
-
-    # Malformed entry -> raises, naming the repo.
-    malformed = FakeStore({(_ns(("pipeline", "repo_commands")), "demo"): {"verify": 42}})
-    with pytest.raises(ValueError, match="demo"):
-        asyncio.run(PipelineServices.from_store(malformed, "anonymous"))
-
-    not_a_dict = FakeStore({(_ns(("pipeline", "repo_commands")), "demo"): "oops"})
-    with pytest.raises(ValueError, match="demo"):
-        asyncio.run(PipelineServices.from_store(not_a_dict, "anonymous"))
-
-
-def test_services_load_repo_commands_from_async_store():
-    """Regression ("state fetch failed: 500"): Aegra injects an
-    AsyncPostgresStore whose SYNC api raises in the event loop — the graph
-    factory runs there, so from_store must read repo_commands via ``asearch``
-    and never touch sync ``search`` (a sync call 500s every request that
-    builds the graph)."""
-    store = AsyncGuardStore(
-        {(_ns(("pipeline", "repo_commands")), "demo"): {"verify": "pytest -q"}}
-    )
-    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
-    assert services.repo_commands["demo"].verify == "pytest -q"
-
-
 def test_verify_writes_full_output_side_item():
     """Shell stages write their FULL output to store side items
     (pipeline/outputs/<thread_id> -> the plain ``<stage_id>`` latest-run key
@@ -943,7 +891,10 @@ def test_verify_writes_full_output_side_item():
     )
     g = build_graph(config=config, services=services)
     result = g.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "tv"}}
+        # The verify command is what the implement agent reports — this
+        # verify-only graph has no implement stage, so seed the hint.
+        {**_initial(), "repo": "demo", "verify_command_hint": "make test"},
+        {"configurable": {"thread_id": "tv"}},
     )
     assert result["status"] == "done"
     item = store.items.get(
@@ -999,7 +950,9 @@ def test_verify_full_output_side_item_is_uncapped():
     )
     g = build_graph(config=config, services=services)
     result = g.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "tbig"}}
+        # No implement stage in this graph: seed the reported verify command.
+        {**_initial(), "repo": "demo", "verify_command_hint": "make test"},
+        {"configurable": {"thread_id": "tbig"}},
     )
     assert result["status"] == "done"
     ns = ("users", "anonymous", "pipeline", "outputs", "tbig")
@@ -1046,14 +999,22 @@ def test_minimized_output_is_shorter_than_full_output():
         {
             "name": "c",
             "stages": [
-                {"id": "v", "kind": "verify", "work": {"command": "make test"}},
-                {"id": "d", "kind": "deploy", "work": {"command": "deploy-demo"}},
+                {"id": "v", "kind": "verify"},
+                {"id": "d", "kind": "deploy"},
             ],
         }
     )
     g = build_graph(config=config, services=services)
     result = g.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "tm"}}
+        # The shell stages' commands are what the agents report (implement /
+        # pr) — this graph has neither stage, so seed the hints.
+        {
+            **_initial(),
+            "repo": "demo",
+            "verify_command_hint": "make test",
+            "deploy_command_hint": "deploy-demo",
+        },
+        {"configurable": {"thread_id": "tm"}},
     )
     assert result["status"] == "done"
     ns = ("users", "anonymous", "pipeline", "outputs", "tm")
@@ -1130,124 +1091,148 @@ def test_agent_stage_writes_per_run_full_output():
 
 
 # --------------------------------------------------------------------------
-# Per-repo command overrides (pipeline/repo_commands)
+# Agent-reported shell commands: the implement agent reports the verify
+# command (implement_submit), the pr agent the deploy command (pr_submit) —
+# nothing is configured (or defaulted) for the shell stages any more.
 # --------------------------------------------------------------------------
 
 
-def test_verify_repo_override_runs_and_beats_work_command():
-    """The repo override (Settings) BEATS the config's ``work.command`` —
-    otherwise a config that already ships a command would never see its
-    repo-specific one. The evidence shows what actually ran."""
+def test_verify_runs_the_command_the_implement_agent_reported():
+    """The implement agent's submission carries verify_command; the verify
+    node runs EXACTLY it (no configured command, no built-in default) and
+    the evidence shows what ran."""
     services, mock, gh = mock_services()
-    services.repo_commands = {"demo": RepoCommands(verify="pytest -q")}
+    mock.signal_bus.verify_command = "pytest -q"
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "pytest -q":
+            return (0, "all green")
+        return mock.default_shell(c, cwd)  # git plumbing keeps its real answers
+
+    mock.shell_handler = handler
     config = PipelineConfig.model_validate(
         {
             "name": "c",
             "stages": [
-                {"id": "verify", "kind": "verify", "work": {"command": "make test"}}
+                {"id": "i", "kind": "implement"},
+                {"id": "v", "kind": "verify"},
             ],
         }
     )
     g = build_graph(config=config, services=services)
     result = g.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcv1"}}
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "arc1"}}
     )
     assert result["status"] == "done"
-    assert result["verify_command"] == "pytest -q"
+    assert result["verify_command_hint"] == "pytest -q"  # the node stored it
+    assert result["verify_command"] == "pytest -q"  # the panel's evidence
     assert any(s["command"] == "pytest -q" for s in mock.shells.values())
     assert not any(s["command"] == "make test" for s in mock.shells.values())
 
 
-def test_verify_command_falls_back_to_work_command_then_default():
-    """No override -> ``work.command``; neither -> the built-in default."""
+def test_verify_retry_command_beats_the_reported_hint():
+    """An escalation retry's explicit command WINS over the hint and is
+    consumed on success — the hint survives for a later retry."""
     services, mock, gh = mock_services()
-    g = build_graph(
-        config=PipelineConfig.model_validate(
-            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
-        ),
-        services=services,
-    )
-    result = g.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcv2"}}
-    )
-    assert result["verify_command"] == "make test"  # DEFAULT_VERIFY_COMMAND
-
-    services2, mock2, _ = mock_services()
-    g2 = build_graph(
-        config=PipelineConfig.model_validate(
-            {
-                "name": "c",
-                "stages": [
-                    {"id": "verify", "kind": "verify", "work": {"command": "cargo test"}}
-                ],
-            }
-        ),
-        services=services2,
-    )
-    result2 = g2.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcv3"}}
-    )
-    assert result2["verify_command"] == "cargo test"
-
-
-def test_verify_repo_override_is_per_repo():
-    """An override for a DIFFERENT repo does not apply; legacy slash paths
-    resolve to their basename (the same identity the picker stores)."""
-    services, mock, gh = mock_services()
-    services.repo_commands = {"other": RepoCommands(verify="other-ci")}
-    g = build_graph(
-        config=PipelineConfig.model_validate(
-            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
-        ),
-        services=services,
-    )
-    result = g.invoke(
-        {**_initial(), "repo": "teams/repo/demo"},
-        {"configurable": {"thread_id": "rcv4"}},
-    )
-    assert result["verify_command"] == "make test"
-    assert not any(s["command"] == "other-ci" for s in mock.shells.values())
-
-    # The same repo picked as a bare name matches the basename override.
-    services2, mock2, _ = mock_services()
-    services2.repo_commands = {"demo": RepoCommands(verify="pytest -q")}
-    g2 = build_graph(
-        config=PipelineConfig.model_validate(
-            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
-        ),
-        services=services2,
-    )
-    result2 = g2.invoke(
-        {**_initial(), "repo": "org/demo"}, {"configurable": {"thread_id": "rcv5"}}
-    )
-    assert result2["verify_command"] == "pytest -q"
-
-
-def test_deploy_repo_override_runs_on_the_target_server():
-    """The deploy stage resolves the same way: repo override -> work.command
-    -> the placeholder. The evidence (deploy_command) shows what ran. The
-    target selection is seeded — deploy syncs the issue's ``target_branch``
-    (ALWAYS non-empty: normalized at provisioning / migrated at intake)."""
-    services, mock, gh = mock_services()
-    services.repo_commands = {"demo": RepoCommands(deploy="make ship")}
     config = PipelineConfig.model_validate(
-        {"name": "c", "stages": [{"id": "deploy", "kind": "deploy"}]}
+        {"name": "c", "stages": [{"id": "v", "kind": "verify"}]}
     )
     g = build_graph(config=config, services=services)
     result = g.invoke(
-        {**_initial(), "repo": "demo", "target_branch": "main"},
-        {"configurable": {"thread_id": "rcd1"}},
+        {
+            **_initial(),
+            "repo": "demo",
+            "verify_command_hint": "make test",
+            "retry_command": "cargo test",
+        },
+        {"configurable": {"thread_id": "arc2"}},
     )
     assert result["status"] == "done"
-    assert result["deploy_command"] == "make ship"
-    assert any(s["command"] == "make ship" for s in mock.shells.values())
+    assert result["verify_command"] == "cargo test"
+    assert result["retry_command"] is None  # consumed
+    assert result["verify_command_hint"] == "make test"  # survives
 
 
-def test_test_stage_repo_override_feeds_the_boot_prompt():
-    """The test stage's boot command resolves the same way and lands in the
-    agent prompt's <boot_command> section."""
+def test_verify_fails_escalation_without_a_reported_command():
+    """No hint (an in-flight thread predating the change, a custom pipeline
+    without an implement stage): the verify node fails LOUDLY into the
+    escalation decision point — no built-in default any more."""
     services, mock, gh = mock_services()
-    services.repo_commands = {"demo": RepoCommands(test="npm run dev")}
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "v", "kind": "verify"}]}
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "arc3"}}
+    )
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "v"
+    assert intr["reason"] == "stage_error"
+    assert "no verify command" in (intr.get("error") or "")
+
+
+def test_deploy_runs_the_command_the_pr_agent_reported():
+    """pr -> deploy: the pr agent's submission carries deploy_command; the
+    pr node stores it as the hint; the deploy node runs EXACTLY it."""
+    services, mock, gh = mock_services()
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the pr stage would have pushed it
+    # The bus's pr signal carries the deploy command but no PR identity —
+    # the node's fallback lookup finds the seeded pull.
+    gh.add_pull(7, f"octo:{branch}", repo="demo")
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "deploy-demo":
+            return (0, "shipped")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "pr", "kind": "pr"},
+                {"id": "d", "kind": "deploy"},
+            ],
+        }
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo", "branch": branch, "target_branch": "main"},
+        {"configurable": {"thread_id": "arc4"}},
+    )
+    assert result["status"] == "done"
+    assert result["deploy_command_hint"] == "deploy-demo"
+    assert result["deploy_command"] == "deploy-demo"
+    assert any(s["command"] == "deploy-demo" for s in mock.shells.values())
+
+
+def test_deploy_fails_escalation_without_a_reported_command():
+    """Same contract as verify: no hint -> the deploy node fails into the
+    escalation point (never a placeholder echo claiming success)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "d", "kind": "deploy"}]}
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo", "target_branch": "main"},
+        {"configurable": {"thread_id": "arc5"}},
+    )
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "d"
+    assert intr["reason"] == "stage_error"
+    assert "no deploy command" in (intr.get("error") or "")
+
+
+def test_test_stage_prompt_carries_no_boot_command():
+    """The boot command setting is GONE: the test agent's prompt has no
+    <boot_command> section — the agent works out how to boot from the repo."""
+    services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
     )
@@ -1255,12 +1240,12 @@ def test_test_stage_repo_override_feeds_the_boot_prompt():
     branch = "issue/add-rate-limiting"
     mock.remote_branches.add(branch)  # the dev stage would have pushed it
     result = g.invoke(
-        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "rtt1"}}
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "arc6"}}
     )
     assert result["status"] == "done"
     prompt = mock.prompts_for(result["sessions"]["t"])[0]
-    assert "Run: npm run dev" in prompt
-
+    assert "<boot_command>" not in prompt
+    assert "boot command" not in prompt.lower()
 
 # --------------------------------------------------------------------------
 # Factory: store loading + per-thread config pinning
@@ -1287,10 +1272,11 @@ def test_factory_empty_store_uses_default():
 def test_factory_state_read_with_async_guarded_store():
     """The issue page's state fetch (threads.read -> graph factory ->
     services): with an AsyncPostgresStore-shaped store the factory must not
-    touch the sync search api — that call 500'd every state read."""
-    store = AsyncGuardStore(
-        {(_ns(("pipeline", "repo_commands")), "demo"): {"verify": "pytest -q"}}
-    )
+    touch the sync api — a sync call 500'd every state read. (Its last
+    sync-search consumer was the repo_commands load — gone with the
+    per-repo command settings; the guard stays for the whole factory
+    path.)"""
+    store = AsyncGuardStore()
     runtime = _runtime(store, access_context="threads.read")
     g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
     assert {"plan", "gate1", "deploy", "merge", "done", "escalated"} <= set(g.nodes)

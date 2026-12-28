@@ -34,11 +34,15 @@ from tests.live.conftest import MOCK_URL  # noqa: F401  (documented endpoint hom
 from tests.live.conftest import STACK_URL as STACK  # noqa: F401  (same, for readers)
 
 
-VERIFY_STAGE = {"id": "ci", "kind": "verify", "work": {"command": "make test"}}
+# The shell stages' commands are what the agents REPORT (nothing is
+# configured any more): these single-stage configs have no implement/pr
+# stage to report one, so each test seeds the hint via start()'s
+# extra_input (the shell scripts below key on the same commands).
+VERIFY_STAGE = {"id": "ci", "kind": "verify"}
 DEPLOY_STAGE = {
     "id": "ship",
     "kind": "deploy",
-    "work": {"command": "deploy-demo", "server": "testing"},
+    "server": "testing",
 }
 TEST_STAGE = {"id": "qa", "kind": "test"}
 
@@ -93,6 +97,7 @@ def test_verify_minimized_output_is_shorter_than_full(stack):
         "Minimized verify output",
         config_name=config["name"],
         config=config,
+        extra_input={"verify_command_hint": "make test"},
     )
 
     values = stack.values(tid)
@@ -148,6 +153,7 @@ def test_deploy_minimized_output_is_shorter_than_full(stack):
         "Minimized deploy output",
         config_name=config["name"],
         config=config,
+        extra_input={"deploy_command_hint": "deploy-demo"},
     )
 
     values = stack.values(tid)
@@ -185,6 +191,7 @@ def test_ci_evidence_carries_the_store_full_output(stack):
         "CI evidence from the store",
         config_name=config["name"],
         config=config,
+        extra_input={"verify_command_hint": "make test"},
     )
 
     values = stack.values(tid)
@@ -236,6 +243,7 @@ def test_verify_full_output_above_old_store_cap_lands_unchanged(stack):
         "Uncapped store item",
         config_name=config["name"],
         config=config,
+        extra_input={"verify_command_hint": "make test"},
     )
 
     values = stack.values(tid)

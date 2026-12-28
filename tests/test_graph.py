@@ -963,11 +963,13 @@ def test_full_pipeline_happy_path_merge_and_deploy():
     assert result["status"] == "done"
     assert result["merge_outcome"] == "merged"
     assert gh.merged == [1]
-    # The deploy command ran on the production server.
-    assert any("echo" in shell["command"] for shell in mock.shells.values())
+    # The deploy command ran on the production server — the one the pr
+    # agent REPORTED (its pr_submit deploy_command; the mock bus defaults
+    # to "deploy-demo"), not a configured/placeholder one.
+    assert any("deploy-demo" in shell["command"] for shell in mock.shells.values())
     assert result["deploy_output"] == "ok"
     # The command the panel shows is the one that actually ran.
-    assert "echo" in result["deploy_command"]
+    assert result["deploy_command"] == "deploy-demo"
 
 
 def test_full_pipeline_skip_deploy_merges_but_does_not_deploy():
@@ -990,7 +992,9 @@ def test_full_pipeline_skip_deploy_merges_but_does_not_deploy():
     assert gh.merged == [1]
     assert result["merge_outcome"] == "merged"
     assert result.get("deploy_output") is None
-    assert not any("echo" in shell["command"] for shell in mock.shells.values())
+    assert not any(
+        "deploy-demo" in shell["command"] for shell in mock.shells.values()
+    )
     assert result["pr_number"] == 1
 
 
@@ -1023,7 +1027,9 @@ def test_skip_deploy_conflict_then_reskip_merges_without_deploy():
     assert gh.merged == [1]
     # Nothing deployed: no deploy command ran.
     assert result.get("deploy_output") is None
-    assert not any("echo" in shell["command"] for shell in mock.shells.values())
+    assert not any(
+        "deploy-demo" in shell["command"] for shell in mock.shells.values()
+    )
 
 
 def test_skip_deploy_conflict_then_approve_deploys():
@@ -2496,7 +2502,6 @@ def test_prompt_templates_render_their_complete_variable_contract():
     previous = prompts.list_section(
         "Previous failures", "previous_failures", ["PREVIOUS_SENTINEL"]
     )
-    command = "\n<boot_command>\nCOMMAND_SENTINEL\n</boot_command>\n"
     ci = "\n<ci_evidence>\nCI_SENTINEL\n</ci_evidence>\n"
     test_report = "\n<test_report>\nREPORT_SENTINEL\n</test_report>\n"
     cases = [
@@ -2558,7 +2563,6 @@ def test_prompt_templates_render_their_complete_variable_contract():
                 "implement_summary": "SUMMARY_SENTINEL",
                 "branch": "BRANCH_SENTINEL",
                 "base": "BASE_SENTINEL",
-                "command_section": command,
                 "ci_evidence_section": ci,
                 "feedback_section": feedback,
                 "previous_failures_section": previous,
@@ -2637,12 +2641,11 @@ def test_prompt_templates_render_their_complete_variable_contract():
         implement_summary="S",
         branch="B",
         base="BASE",
-        command_section="",
         ci_evidence_section="",
         feedback_section="",
         previous_failures_section="",
     )
-    for tag in ("boot_command", "ci_evidence", "feedback", "previous_failures"):
+    for tag in ("ci_evidence", "feedback", "previous_failures"):
         assert f"<{tag}>" not in test_text
 
 
@@ -2701,7 +2704,6 @@ def test_test_prompt_requires_teardown():
         implement_summary="S",
         branch="issue/x",
         base="main",
-        command_section="",
         ci_evidence_section="",
         feedback_section="",
         previous_failures_section="",
@@ -2732,7 +2734,6 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
         implement_summary="S",
         branch="issue/x",
         base="main",
-        command_section="",
         ci_evidence_section="",
         feedback_section="",
         previous_failures_section="",
@@ -3416,7 +3417,12 @@ def test_verify_runs_its_command_in_a_tracked_session():
         ),
         services=services,
     )
-    result = graph.invoke(_initial(), {"configurable": {"thread_id": "ses-verify"}})
+    # The verify command is what the implement agent reports — this
+    # verify-only graph has no implement stage, so seed the hint.
+    result = graph.invoke(
+        {**_initial(), "verify_command_hint": "make test"},
+        {"configurable": {"thread_id": "ses-verify"}},
+    )
     assert result["status"] == "done"
 
     session_id = result["sessions"]["verify"]
@@ -3455,8 +3461,10 @@ def test_deploy_runs_its_command_in_a_tracked_session():
         ),
         services=services,
     )
+    # The deploy command is what the pr agent reports — this deploy-only
+    # graph has no pr stage, so seed the hint.
     result = graph.invoke(
-        {**_initial(), "target_branch": "main"},
+        {**_initial(), "target_branch": "main", "deploy_command_hint": "deploy-demo"},
         {"configurable": {"thread_id": "ses-deploy"}},
     )
     assert result["status"] == "done"
@@ -4919,7 +4927,8 @@ def test_deploy_syncs_the_checkout_to_the_target_branch_before_running():
         services=services,
     )
     result = graph.invoke(
-        {**_initial(), "target_branch": "main"},
+        # No pr stage in this graph: seed the command the pr agent reports.
+        {**_initial(), "target_branch": "main", "deploy_command_hint": "deploy-demo"},
         {"configurable": {"thread_id": "sync-1"}},
     )
     assert result["status"] == "done"
@@ -4951,7 +4960,8 @@ def test_deploy_diverged_checkout_escalates_instead_of_merging():
         services=services,
     )
     result = graph.invoke(
-        {**_initial(), "target_branch": "main"},
+        # No pr stage in this graph: seed the command the pr agent reports.
+        {**_initial(), "target_branch": "main", "deploy_command_hint": "deploy-demo"},
         {"configurable": {"thread_id": "sync-2"}},
     )
     intr = result["__interrupt__"][0].value
@@ -4988,7 +4998,11 @@ def test_deploy_skips_the_sync_for_a_non_git_cwd():
         ),
         services=services,
     )
-    result = graph.invoke(_initial(), {"configurable": {"thread_id": "sync-3"}})
+    result = graph.invoke(
+        # No pr stage in this graph: seed the command the pr agent reports.
+        {**_initial(), "deploy_command_hint": "deploy-demo"},
+        {"configurable": {"thread_id": "sync-3"}},
+    )
     assert result["status"] == "done"
     assert not any(c.startswith("git fetch") for c in seen)
     assert result["deploy_command"] in seen
@@ -5202,7 +5216,6 @@ def test_test_prompt_checkout_command_survives_the_slash():
         implement_summary="S",
         branch=branch,
         base="main",
-        command_section="",
         ci_evidence_section="",
         feedback_section="",
         previous_failures_section="",
@@ -5542,7 +5555,7 @@ def test_escalation_mark_done_keeps_branch_and_deletes_worktree():
 def test_escalation_continue_carries_command_for_shell_retry():
     """A shell-stage escalation (verify) continues with a command override:
     it rides ``retry_command`` into state, the retried verify runs THAT
-    command (not the configured default), and consumes it on success."""
+    command (not the agent-reported hint), and consumes it on success."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -5578,10 +5591,8 @@ def test_escalation_continue_carries_command_for_shell_retry():
 def test_escalation_restart_clears_stale_retry_command():
     """Restart is a full reset: a retry command left over from a FAILED shell
     retry (the failure deliberately keeps it) must not leak into the
-    restarted pipeline — its deploy runs the configured command, not the
+    restarted pipeline — its deploy runs the agent-reported command, not the
     stale override."""
-    from plan_approve_build.nodes.prompts import DEPLOY_PLACEHOLDER
-
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -5603,7 +5614,10 @@ def test_escalation_restart_clears_stale_retry_command():
         return mock.default_shell(cmd, cwd)
 
     mock.shell_handler = handler
-    g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
+    # No pr stage in this config: seed the command the pr agent reports.
+    # (Restart clears ``retry_command`` but NOT the hint — the reported
+    # command is a repo property the restarted pipeline keeps.)
+    g.invoke({**_initial(), "deploy_command_hint": "make deploy"}, cfg)
     _stop_via_update_state(g, cfg, "deploy")
 
     result = g.invoke(_approve(), cfg)  # gate1 -> deploy bails (stopped)
@@ -5627,9 +5641,9 @@ def test_escalation_restart_clears_stale_retry_command():
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["retry_command"] is None
 
-    # The restarted deploy runs the CONFIGURED command, not the stale one.
+    # The restarted deploy runs the REPORTED command, not the stale one.
     result = g.invoke(_approve(), cfg)
-    assert result["deploy_command"] == DEPLOY_PLACEHOLDER
+    assert result["deploy_command"] == "make deploy"
     assert result["status"] == "done"
     assert sum(1 for s in mock.shells.values() if s["command"] == "custom ci") == 1
 

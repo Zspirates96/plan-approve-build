@@ -53,7 +53,6 @@ export function NodeDrawer({
     typeof stage.work?.model === "string" ? stage.work.model : "",
   );
   const [prompt, setPrompt] = useState(stage.work?.prompt ?? "");
-  const [command, setCommand] = useState(stage.work?.command ?? "");
   const [cwd, setCwd] = useState(stage.work?.cwd ?? "");
   const [reviewers, setReviewers] = useState(
     stage.work?.reviewers != null ? String(stage.work.reviewers) : "",
@@ -83,14 +82,12 @@ export function NodeDrawer({
       if (prompt.trim()) work.prompt = prompt;
     }
     if (kind === "verify" || kind === "deploy") {
-      if (command.trim()) work.command = command;
       if (cwd.trim()) work.cwd = cwd;
     }
     if (kind === "review") {
       const r = numField(reviewers);
       if (r != null) work.reviewers = r;
     }
-    if (kind === "test" && command.trim()) work.command = command;
     if (kind === "deploy" && server) work.server = server;
 
     const next: StageConfig = { id: trimmedId, kind };
@@ -173,7 +170,7 @@ export function NodeDrawer({
           {lockStructure && (
             <p className="text-xs text-muted-foreground/80">
               Part of the base topology — duplicate the config to change it. Work
-              settings (model, prompt, timeout, command…) stay editable.
+              settings (model, prompt, cwd…) stay editable.
             </p>
           )}
 
@@ -239,42 +236,24 @@ export function NodeDrawer({
             </>
           )}
 
-          {/* verify / deploy: command + cwd */}
+          {/* verify / deploy: cwd only. The command itself is NOT a setting
+              any more — the implement agent reports the verify command and
+              the pr agent the deploy command (their submit tools carry it). */}
           {(kind === "verify" || kind === "deploy") && (
-            <>
-              <div>
-                <label htmlFor="nd-command" className={labelCls}>
-                  {kind === "verify" ? "CI command" : "Deploy command"}
-                </label>
-                <input
-                  id="nd-command"
-                  type="text"
-                  value={command}
-                  onChange={(e) => setCommand(e.target.value)}
-                  placeholder={kind === "verify" ? "make test" : "deploy command"}
-                  spellCheck={false}
-                  className={`${inputCls} font-mono`}
-                />
-                <p className="mt-1 text-xs text-muted-foreground/80">
-                  A repo override on the Settings page (&quot;Repo commands&quot;)
-                  takes precedence for the issue&apos;s repo.
-                </p>
-              </div>
-              <div>
-                <label htmlFor="nd-cwd" className={labelCls}>
-                  Working directory
-                </label>
-                <input
-                  id="nd-cwd"
-                  type="text"
-                  value={cwd}
-                  onChange={(e) => setCwd(e.target.value)}
-                  placeholder="empty = issue worktree / server directory"
-                  spellCheck={false}
-                  className={`${inputCls} font-mono`}
-                />
-              </div>
-            </>
+            <div>
+              <label htmlFor="nd-cwd" className={labelCls}>
+                Working directory
+              </label>
+              <input
+                id="nd-cwd"
+                type="text"
+                value={cwd}
+                onChange={(e) => setCwd(e.target.value)}
+                placeholder="empty = issue worktree / server directory"
+                spellCheck={false}
+                className={`${inputCls} font-mono`}
+              />
+            </div>
           )}
 
           {/* review extras */}
@@ -300,28 +279,6 @@ export function NodeDrawer({
                   no implement before it) reviews the plan.
                 </p>
               </div>
-            </div>
-          )}
-
-          {/* test extras */}
-          {kind === "test" && (
-            <div>
-              <label htmlFor="nd-boot" className={labelCls}>
-                Boot command
-              </label>
-              <input
-                id="nd-boot"
-                type="text"
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
-                placeholder="empty = the agent works it out from the repo"
-                spellCheck={false}
-                className={`${inputCls} font-mono`}
-              />
-              <p className="mt-1 text-xs text-muted-foreground/80">
-                A repo override on the Settings page (&quot;Repo commands&quot;)
-                takes precedence for the issue&apos;s repo.
-              </p>
             </div>
           )}
 
