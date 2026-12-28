@@ -514,6 +514,17 @@ One-time ops **per server machine**:
   or config; `gh` reads the same env. Trade-off (accepted for the
   accidents-not-intent model): any shell-capable session could read the env
   var — the scoped, expiring token bounds a leak.
+- **GitHub CLI (`gh`) on the dev server**: install `gh` on the machine
+  hosting the **dev** role's OpenCode server (<https://cli.github.com>; e.g.
+  `winget`, `brew`, or your distro's package manager) — the pr stage's whole
+  PR lifecycle runs through it (`gh pr create`). Nothing else to configure:
+  `gh` authenticates with the same `GITHUB_TOKEN` env as the credential
+  helper above. No other stage shells out to `gh` — git network ops go
+  through the credential helper, and the post-gate3 merge is the pipeline's
+  own API call. If `gh` is missing the pr stage degrades: the agent
+  escalates or falls back to raw REST via `curl` — so treat a missing `gh`
+  as a broken dev server, not a supported fallback. Verify with
+  `gh --version` / `gh auth status`.
 - **Reachability**: to reach the dashboard — and so the session deep links —
   from other machines, the OpenCode server must listen beyond loopback
   (`opencode serve --hostname 0.0.0.0`) with its port allowed through the
@@ -687,6 +698,9 @@ uv run pytest                # unit suite green (live suites skip without the ga
 
 - The dev server answers `GET /health` (§4); the MCP server answers
   `GET /health` unauthenticated (§9, when it runs).
+- On the machine running the **dev** role's OpenCode server: `gh --version`
+  answers and `gh auth status` shows the `GITHUB_TOKEN` env as the credential
+  (§7) — the pr stage creates PRs with `gh`.
 - The dashboard's `/login` answers (§8); logging in lands on `/issues`.
 - In an OpenCode session: ask it to look up Aegra docs or LangGraph semantics
   (the MCP tools should answer) or mention a topic such as human-in-the-loop —
