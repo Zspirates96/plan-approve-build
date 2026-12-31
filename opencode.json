@@ -31,15 +31,6 @@
         ],
         "disabled": false,
         "codemode": false
-      },
-      "qmd": {
-        "type": "local",
-        "command": [
-          "qmd",
-          "mcp"
-        ],
-        "disabled": false,
-        "codemode": false
       }
     }
   },
