@@ -75,7 +75,7 @@ Read the repository and produce a concrete implementation plan against {target_r
 Run ``git fetch origin``. If {base_ref} advanced, run ``git rebase {base_ref}``. Inspect and rebase only; never commit, push, or merge.
 
 ## Report
-Call the `pipeline` MCP server's `plan_submit` tool (`pipeline_plan_submit`) with the plan as `plan`. The tool call is the stage result. Call it once, then stop."""
+Call the `pipeline` MCP server's `plan_submit` tool (`pipeline_plan_submit`) with the plan as `plan`. A human reads it verbatim in the pipeline dashboard, and downstream stages consume it too: make it readable and well structured — clear Markdown sections, short paragraphs and bullets, no internal shorthand or raw dumps. The tool call is the stage result. Call it once, then stop."""
 
 SYNC_BLOCK = """## Git sync — start of work
 Run ``git fetch origin``, then rebase the issue branch onto {base_ref}. Resolve every conflict with ``git -c core.editor=true rebase --continue`` until it completes.
@@ -105,13 +105,13 @@ Implement the plan.
 - Do not create a pull request.
 
 ## Report
-Call the `pipeline` MCP server's `implement_submit` tool (`pipeline_implement_submit`) with a short summary of what changed as `summary`, and the command the VERIFY stage should run to test this repository (its unit-test / CI command, e.g. ``make test`` or ``pytest -q``) as `verify_command`. The tool call is the stage result. Call it once, then stop."""
+Call the `pipeline` MCP server's `implement_submit` tool (`pipeline_implement_submit`) with a short summary of what changed as `summary`, and the command the VERIFY stage should run to test this repository (its unit-test / CI command, e.g. ``make test`` or ``pytest -q``) as `verify_command`. The `summary` is read by a human verbatim in the pipeline dashboard: write it as readable, well-structured Markdown — a brief overview, then bullets for each changed area; no raw logs, diffs, or internal shorthand. The tool call is the stage result. Call it once, then stop."""
 
 _REVIEW_CONTRACT = """## Report
 Call the `pipeline` MCP server's `review_submit` tool (`pipeline_review_submit`) with:
 - `verdict`: "clean" or "findings"
 - `findings`: genuine issues only — what is wrong, why it matters, and what to change; empty for clean
-- `report`: readable review prose
+- `report`: the review a human reads verbatim in the pipeline dashboard — readable, well-structured Markdown (lead with the verdict, then short sections per concern); no raw dumps
 
 Report only findings that genuinely matter; no nitpicks."""
 
@@ -203,7 +203,7 @@ Read the diff first. A docs-only change needs no boot: report "pass" with a note
 Call the `pipeline` MCP server's `test_submit` tool (`pipeline_test_submit`) with:
 - `verdict`: "pass" or "fail"
 - `findings`: failed checks with error/exit code and key output; empty for pass
-- `report`: readable checks, evidence, committed tests, and teardown
+- `report`: the report a human reads verbatim in the pipeline dashboard — readable, well-structured Markdown covering the checks, evidence, committed tests, and teardown
 
 """
 
@@ -239,7 +239,7 @@ Testing: {test_summary}
 4. Run ``git merge {target_ref}`` and resolve every conflict.
 5. If code changed, run the FULL test suite, fix failures, and commit fixes.
 6. Push the issue branch with ``git push --force-with-lease origin {branch}``. Never push {target_ref}.
-7. If a diff summary is needed, refresh it with ``git diff --stat {target_ref}...HEAD`` after syncing. Write a markdown body summarizing the plan, diff, and evidence above.
+7. If a diff summary is needed, refresh it with ``git diff --stat {target_ref}...HEAD`` after syncing. Write a markdown body summarizing the plan, diff, and evidence above. The body becomes the PR description and is read by humans verbatim: keep it readable and well structured (what changed, why, how it was verified), not an internal log.
 8. Create the PR with ``gh pr create`` against {target_ref}, using the title above.
 
 ## Report
@@ -264,7 +264,7 @@ Finish the {operation}: resolve remaining conflicts and complete it with ``git -
 
 Push with ``git push --force-with-lease origin {branch}``; issue branch ONLY.
 
-If a PR already exists, call `pr_submit` (`pipeline_pr_submit`) with a short resolution summary as `body` and the repository's deploy command as `deploy_command`. Otherwise create the PR against {target_ref} with ``gh pr create``, then call `pr_submit` with `body`, `pr_number`, `pr_url`, and `deploy_command`. Then stop."""
+If a PR already exists, call `pr_submit` (`pipeline_pr_submit`) with a short resolution summary as `body` — a human reads it verbatim, so keep it readable and well structured — and the repository's deploy command as `deploy_command`. Otherwise create the PR against {target_ref} with ``gh pr create``, then call `pr_submit` with `body`, `pr_number`, `pr_url`, and `deploy_command`. Then stop."""
 
 CONTINUE = """You are being re-run: {reason}.
 {injected_section}
