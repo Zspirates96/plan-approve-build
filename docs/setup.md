@@ -128,11 +128,12 @@ step, no drain before deploying. What REMAINS manual, once per stack:
   MCP service refuses to boot without it) and already in the API process's
   environment: the injector resolves the entry's bearer from it.
 
-Either value unset → the pipeline entry is skipped at injection with a
-clear log (agent stages cannot report) — set both for the reporting
-guarantee. `PAB_MCP_TOKEN` on the OpenCode servers' machines is only needed
-for the MANUAL registration pattern below (config-file entries) — the
-runtime injection path does not use it.
+Either value unset → provisioning fails LOUDLY at the node before any
+MCP PUT (the injector names the missing variable) — agent stages cannot
+report without the bus, so the run escalates instead of proceeding. Set
+both for the reporting guarantee. `PAB_MCP_TOKEN` on the OpenCode servers'
+machines is only needed for the MANUAL registration pattern below
+(config-file entries) — the runtime injection path does not use it.
 
 The injected entry disables OAuth (the bearer token IS the credential) and
 mirrors this shape — the bearer is resolved from the backend's
@@ -194,9 +195,11 @@ Failure modes:
   replaces the old silent 2h `AgentSignalTimeout` for a missing
   registration. Injection fails but the entry is ALREADY registered (drift,
   reinstall): logged, the run proceeds.
-- **`PAB_MCP_URL` or `MCP_AUTH_TOKEN` unset on the backend**: the pipeline
-  entry is skipped with a clear log (the codegraph entry still injects) —
-  agent stages cannot report until both are set.
+- **`PAB_MCP_URL` or `MCP_AUTH_TOKEN` unset on the backend**: provisioning
+  fails LOUDLY at the node (`RuntimeError` naming the variable, before any
+  MCP PUT) — the runtime entry cannot carry the reporting bus without both,
+  so the stage escalates with actionable guidance instead of running agents
+  that cannot report. Set both where the API service runs and restart.
 - **An interactive OpenCode session the pipeline never provisioned** (no
   injection ran for it): its agents cannot call the tools — a stage waits to
   its timeout and escalates with a message pointing at `opencode mcp list`.
@@ -743,7 +746,7 @@ Environment variables (the full reference is
 | `QUEUE_USER_ID` | queue worker | the store user whose queue the worker serves (default `anonymous` — Aegra's no-auth mode) |
 | `MCP_AUTH_TOKEN` | MCP server, server (backend) | the shared bearer token — the MCP service requires it (default `change-me`; SET IT); the runtime injection resolves the pipeline entry's bearer from it too; must match `PAB_MCP_TOKEN` on the OpenCode servers for the MANUAL registration path (§2) |
 | `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
-| `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP registry at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path). Unset → the pipeline entry is skipped (agents cannot report); the entry's bearer comes from `MCP_AUTH_TOKEN` in the same `.env` |
+| `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP registry at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path). Unset → provisioning FAILS LOUDLY at the node (agents cannot report without it); the entry's bearer comes from `MCP_AUTH_TOKEN` in the same `.env` |
 | `LANGGRAPH_URL` | CLI / tests | server URL for integration tests (default `http://localhost:2026`) |
 | `PAB_OPENCODE_URL` | tests | an OpenCode server the store's `pipeline/servers` must point at (pipeline-dependent integration tests) |
 

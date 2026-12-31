@@ -5257,14 +5257,11 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
     assert inits[0]["cwd"] == "/wt/0"
 
 
-def test_ensure_worktree_injects_on_the_test_server_and_skips_pipeline_without_url(
-    monkeypatch,
-):
-    """The test role gets its OWN server's injection (the mock-test host),
-    and with PAB_MCP_URL unset the pipeline entry is skipped while the
-    codegraph entry still injects — no crash, the worktree still gets
-    indexed."""
-    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+def test_ensure_worktree_injects_on_the_test_server(monkeypatch):
+    """The test role gets its OWN server's injection (the mock-test host):
+    BOTH entries land there (pipeline + codegraph), and the worktree still
+    gets indexed."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
     monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
     updates = ensure_worktree(
@@ -5276,12 +5273,32 @@ def test_ensure_worktree_injects_on_the_test_server_and_skips_pipeline_without_u
         issue=ISSUE,
     )
     assert updates["test_worktree"]
-    assert [p["name"] for p in mock.mcp_puts] == ["codegraph"]
+    assert [p["name"] for p in mock.mcp_puts] == ["pipeline", "codegraph"]
+    assert "PUT mock-test/api/experimental/mcp/pipeline" in mock.requests
     assert "PUT mock-test/api/experimental/mcp/codegraph" in mock.requests
-    assert "PUT mock-test/api/experimental/mcp/pipeline" not in mock.requests
     inits = _init_commands(mock)
     assert len(inits) == 1
     assert inits[0]["cwd"] == updates["test_worktree"]
+
+
+def test_ensure_worktree_fails_loudly_without_url(monkeypatch):
+    """PAB_MCP_URL unset -> ensure_worktree RAISES before provisioning: the
+    injection cannot produce a reporting bus, so the node fails here (the
+    work_node escalation path) instead of running agents that cannot report.
+    No MCP PUT is attempted."""
+    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
+    services, mock, gh = mock_services()
+    with pytest.raises(RuntimeError, match="PAB_MCP_URL"):
+        ensure_worktree(
+            _toolchain_state(),
+            services,
+            role="test",
+            thread_id="31",
+            title="Add rate limiting",
+            issue=ISSUE,
+        )
+    assert mock.mcp_puts == []
 
 
 def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch):
@@ -5307,32 +5324,33 @@ def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch)
     assert _init_commands(mock) == []
 
 
-def test_ensure_worktree_skips_pipeline_without_the_token(monkeypatch):
-    """MCP_AUTH_TOKEN unset (URL set): the skip ladder — the runtime entry
-    cannot carry the reporting bus without its bearer (the registry cannot
-    resolve a host-side placeholder), so the pipeline entry is skipped with
-    a clear log while the codegraph entry still injects."""
+def test_ensure_worktree_fails_loudly_without_the_token(monkeypatch):
+    """MCP_AUTH_TOKEN unset (URL set): ensure_worktree RAISES before
+    provisioning — the runtime entry cannot carry the reporting bus without
+    its bearer (the registry cannot resolve a host-side placeholder), so the
+    node fails here naming the variable instead of running unreportable
+    agents. No MCP PUT is attempted."""
     monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
     monkeypatch.delenv("MCP_AUTH_TOKEN", raising=False)
     services, mock, gh = mock_services()
-    updates = ensure_worktree(
-        _toolchain_state(),
-        services,
-        role="test",
-        thread_id="31",
-        title="Add rate limiting",
-        issue=ISSUE,
-    )
-    assert updates["test_worktree"]
-    assert [p["name"] for p in mock.mcp_puts] == ["codegraph"]
-    assert "PUT mock-test/api/experimental/mcp/pipeline" not in mock.requests
+    with pytest.raises(RuntimeError, match="MCP_AUTH_TOKEN"):
+        ensure_worktree(
+            _toolchain_state(),
+            services,
+            role="test",
+            thread_id="31",
+            title="Add rate limiting",
+            issue=ISSUE,
+        )
+    assert mock.mcp_puts == []
 
 
 def test_codegraph_init_failure_never_breaks_provisioning(monkeypatch):
     """A non-zero ``codegraph init`` (missing binary, broken index) is a
     warning, never a stage failure — the Playwright posture: provisioning
     succeeds, the agents degrade to grep."""
-    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
 
     def handler(command, cwd):
@@ -5408,9 +5426,9 @@ def test_ensure_worktree_without_services_raises_even_when_set_up():
 # --------------------------------------------------------------------------
 # The runtime MCP injection unit pins — opencode/mcp_config.py + the two
 # client routes. Server-free, next to the ensure_worktree integration pins
-# above: the integration pins prove the WIRING (which server, when, the skip
-# ladder through the real graph); these pin the INJECTED entry shapes and
-# the failure contract at the unit level. (The committed opencode config
+# above: the integration pins prove the WIRING (which server, when, the
+# loud-failure ladder through the real graph); these pin the INJECTED entry
+# shapes and the failure contract at the unit level. (The committed opencode config
 # itself is deliberately NOT test-pinned — review feedback: no tests for
 # the opencode config.)
 # --------------------------------------------------------------------------
@@ -5519,33 +5537,40 @@ def test_happy_path_is_exactly_two_puts_and_no_listing():
 
 
 @pytest.mark.parametrize("url", [None, "", "   "])
-def test_url_unset_skips_pipeline_codegraph_still_injects(url):
-    """PAB_MCP_URL unset -> the pipeline entry is SKIPPED with a clear log
-    (the outcome says so); the codegraph entry still injects; no crash."""
+def test_url_unset_fails_loudly_before_any_put(url):
+    """PAB_MCP_URL unset -> LOUD failure (RuntimeError naming the variable):
+    the injection cannot produce a reporting bus without it, so provisioning
+    fails here instead of running agents that cannot report. Fail-fast: NO
+    PUT is attempted — not even codegraph (the node is failing anyway)."""
     client = _FakeClient()
-    outcome = _ensure(client, url=url)
-    assert [name for name, _ in client.puts] == [CODEGRAPH_SERVER]
-    assert "skipped" in outcome and "PAB_MCP_URL" in outcome
-    assert CODEGRAPH_SERVER in outcome
+    with pytest.raises(RuntimeError) as excinfo:
+        _ensure(client, url=url)
+    message = str(excinfo.value)
+    assert "PAB_MCP_URL" in message
+    assert client.puts == []
 
 
 @pytest.mark.parametrize("token", [None, "", "   "])
-def test_token_unset_skips_pipeline_codegraph_still_injects(token):
-    """MCP_AUTH_TOKEN unset -> the same skip ladder: the runtime entry
-    cannot carry the reporting bus without its bearer (and the registry
-    cannot resolve a host-side placeholder to supply it), so the pipeline
-    entry is skipped with a clear log; codegraph still injects."""
+def test_token_unset_fails_loudly_before_any_put(token):
+    """MCP_AUTH_TOKEN unset -> the same loud failure: the runtime entry
+    cannot carry the reporting bus without its bearer (the registry cannot
+    resolve a host-side placeholder to supply it), so provisioning fails
+    here naming the variable; no PUT is attempted."""
     client = _FakeClient()
-    outcome = _ensure(client, token=token)
-    assert [name for name, _ in client.puts] == [CODEGRAPH_SERVER]
-    assert "skipped" in outcome and "MCP_AUTH_TOKEN" in outcome
+    with pytest.raises(RuntimeError) as excinfo:
+        _ensure(client, token=token)
+    message = str(excinfo.value)
+    assert "MCP_AUTH_TOKEN" in message
+    assert client.puts == []
 
 
-def test_both_unset_names_both_in_the_skip():
+def test_both_unset_names_both_in_the_failure():
     client = _FakeClient()
-    outcome = ensure_mcp_servers(client, url=None, token=None)
-    assert [name for name, _ in client.puts] == [CODEGRAPH_SERVER]
-    assert "PAB_MCP_URL" in outcome and "MCP_AUTH_TOKEN" in outcome
+    with pytest.raises(RuntimeError) as excinfo:
+        ensure_mcp_servers(client, url=None, token=None)
+    message = str(excinfo.value)
+    assert "PAB_MCP_URL" in message and "MCP_AUTH_TOKEN" in message
+    assert client.puts == []
 
 
 def test_invalid_url_fails_loudly():

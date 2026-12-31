@@ -51,11 +51,16 @@ injector carries the literal, with a deliberately narrow exposure:
 
 The URL (``PAB_MCP_URL``, the backend's env) is operator-set and validated
 http(s). Both values come from the caller's environment: unset URL OR unset
-token → the pipeline entry is SKIPPED with a clear log (codegraph still
-injects); the docs make both mandatory for the reporting guarantee.
+token → LOUD failure (:class:`RuntimeError` naming what is missing, BEFORE
+any PUT) — the injection cannot produce a reporting bus without both, and a
+stage without the bus cannot report at all, so provisioning must not proceed
+(the node's normal failure path turns it into the stage_error escalation).
 
 **Failure contract** (enforced by :func:`ensure_mcp_servers`):
 
+- ``PAB_MCP_URL`` OR ``MCP_AUTH_TOKEN`` unset → LOUD, actionable error
+  before any PUT (fail at provisioning, never a silent skip: a run whose
+  agents cannot report would otherwise burn its whole signal timeout).
 - PUT fails AND ``pipeline`` confirmed absent (re-check via ``list_mcp_servers``)
   -> LOUD, actionable error: failing at provisioning beats a 2h
   ``AgentSignalTimeout`` (the node's normal failure path turns it into the
@@ -162,9 +167,10 @@ def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None
     backend's environment: the URL is the address the OpenCode servers use
     to reach the pipeline MCP host (operator-set, validated http(s)), the
     token the bearer the runtime entry carries (the runtime registry cannot
-    resolve host-side placeholders — module docstring). EITHER unset → the
-    pipeline entry is skipped with a clear log (codegraph still injects);
-    the docs make both mandatory for the reporting guarantee. PUT-per-call =
+    resolve host-side placeholders — module docstring). EITHER unset → LOUD
+    failure (:class:`RuntimeError` naming what is missing, before any PUT):
+    the reporting bus cannot be registered without both, so provisioning
+    fails here instead of running agents that cannot report. PUT-per-call =
     replace semantics: the current env values are re-asserted every issue,
     so a changed URL or a rotated token converges at the next run.
 
@@ -181,50 +187,57 @@ def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None
         if not value
     ]
     if missing:
-        log.warning(
-            "skipping the pipeline MCP injection — %s unset in the backend "
-            "environment (agent stages cannot report without it; the "
-            "codegraph entry still injects)",
-            " + ".join(missing),
+        # LOUD, before ANY PUT: the runtime entry needs the literal bearer
+        # AND the URL — a silent skip would run agents that cannot report
+        # (the old behavior burned the whole signal timeout before the
+        # stage_error escalation; failing at provisioning is immediate and
+        # the message says exactly what to set and where).
+        raise RuntimeError(
+            f"the pipeline MCP server cannot be injected — "
+            f"{' + '.join(missing)} unset in the backend environment: the "
+            f"runtime entry carries the bearer as a literal (the registry "
+            f"cannot interpolate host-side placeholders) and the URL is the "
+            f"address the OpenCode servers use to reach the pipeline MCP "
+            f"host — without both, agent stages have no way to report. Set "
+            f"{' and '.join(missing)} where the backend runs (the API "
+            f"service's environment in docker-compose) and restart"
         )
-        outcomes.append(f"{PIPELINE_SERVER} skipped ({' + '.join(missing)} unset)")
-    else:
-        if not _URL_SCHEME_RE.match(url):
-            raise RuntimeError(
-                f"PAB_MCP_URL must be an http(s) URL — the address the "
-                f"OpenCode servers use to reach the pipeline MCP host "
-                f"(e.g. http://<stack-host>:2027/mcp) — got: {url!r}"
-            )
+    if not _URL_SCHEME_RE.match(url):
+        raise RuntimeError(
+            f"PAB_MCP_URL must be an http(s) URL — the address the "
+            f"OpenCode servers use to reach the pipeline MCP host "
+            f"(e.g. http://<stack-host>:2027/mcp) — got: {url!r}"
+        )
+    try:
+        client.add_mcp_server(PIPELINE_SERVER, pipeline_config(url, token))
+        outcomes.append(PIPELINE_SERVER)
+    except Exception as exc:  # noqa: BLE001 — the contract decides below
         try:
-            client.add_mcp_server(PIPELINE_SERVER, pipeline_config(url, token))
-            outcomes.append(PIPELINE_SERVER)
-        except Exception as exc:  # noqa: BLE001 — the contract decides below
-            try:
-                present = _pipeline_registered(client)
-            except Exception as check_exc:  # noqa: BLE001
-                raise RuntimeError(
-                    f"cannot inject the pipeline MCP server into the OpenCode "
-                    f"server ({exc}), and the registry re-check failed too "
-                    f"({check_exc}) — the server may be unreachable, and the "
-                    f"agents would be unable to report: check the server "
-                    f"URL/password (opencode serve prints a new one on every "
-                    f"restart) and that the pipeline MCP host ({url}) is "
-                    f"reachable"
-                ) from check_exc
-            if not present:
-                raise RuntimeError(
-                    f"cannot inject the pipeline MCP server into the OpenCode "
-                    f"server ({exc}) and the entry is absent — the agents "
-                    f"would be unable to report their stage results: check "
-                    f"the server URL/password and that the pipeline MCP host "
-                    f"({url}) is reachable"
-                ) from exc
-            log.warning(
-                "pipeline MCP injection failed (%s) but the entry is already "
-                "registered — proceeding",
-                exc,
-            )
-            outcomes.append(f"{PIPELINE_SERVER} (pre-existing)")
+            present = _pipeline_registered(client)
+        except Exception as check_exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"cannot inject the pipeline MCP server into the OpenCode "
+                f"server ({exc}), and the registry re-check failed too "
+                f"({check_exc}) — the server may be unreachable, and the "
+                f"agents would be unable to report: check the server "
+                f"URL/password (opencode serve prints a new one on every "
+                f"restart) and that the pipeline MCP host ({url}) is "
+                f"reachable"
+            ) from check_exc
+        if not present:
+            raise RuntimeError(
+                f"cannot inject the pipeline MCP server into the OpenCode "
+                f"server ({exc}) and the entry is absent — the agents "
+                f"would be unable to report their stage results: check "
+                f"the server URL/password and that the pipeline MCP host "
+                f"({url}) is reachable"
+            ) from exc
+        log.warning(
+            "pipeline MCP injection failed (%s) but the entry is already "
+            "registered — proceeding",
+            exc,
+        )
+        outcomes.append(f"{PIPELINE_SERVER} (pre-existing)")
 
     try:
         client.add_mcp_server(CODEGRAPH_SERVER, codegraph_config())
