@@ -39,8 +39,10 @@ services:
   # Pipeline MCP server — the agent→system signalling bus: agent stages
   # report their results through it (the LangGraph store IS the bus — see
   # plan_approve_build/mcp_server.py). OpenCode servers connect to it as a
-  # remote MCP server (docs/setup.md → "The `pipeline` MCP server"); the shared token
-  # must match PAB_MCP_TOKEN on those servers.
+  # remote MCP server (docs/setup.md → "The `pipeline` MCP server"): the
+  # automatic runtime injection resolves its bearer from MCP_AUTH_TOKEN
+  # below; the manual config-file registration path needs PAB_MCP_TOKEN on
+  # those servers to match it.
   pipeline_mcp:
     build:
       context: .

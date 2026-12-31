@@ -97,9 +97,8 @@ for:
 | `aegra-docs` | remote (`https://docs.aegra.dev/mcp`) | Real-time access to the Aegra server docs: deployment, configuration, auth, HITL, threads/state, streaming, cron, observability |
 | `docs-langchain` | remote (`https://docs.langchain.com/mcp`) | Real-time access to the LangGraph docs: graphs, state/reducers, `interrupt()`/`Command`, checkpointers — the graph code itself |
 | `playwright` | local (`npx @playwright/mcp@latest --headless`) | Browser automation: the **test stage's** UI probes on the testing server, and any UI verification. Required on the **testing server's** OpenCode (see §7); without it the test agent falls back to non-browser probes (HTTP/CLI) and reports what it could not verify |
-| `pipeline` | remote (the stack's MCP server) | The agent→system reporting bus — every agent stage ends by calling its `pipeline_*` tool. Registered per OpenCode server, below |
+| `pipeline` | remote (the stack's MCP server) | The agent→system reporting bus — every agent stage ends by calling its `pipeline_*` tool. Registered per OpenCode server **automatically at provisioning** (see below) |
 | `codegraph` | local (`codegraph serve --mcp`) | Code intelligence over the checkout — symbol search, call paths, blast radius in one call (see §3) |
-| `qmd` | local (`qmd mcp`) | **Optional pilot** — on-device hybrid search over the repo's curated Markdown (README, `docs/`, reports). Committed **disabled by default**; enabling it is a deliberate per-host choice (see §11) |
 
 The two documentation MCPs need no sign-in (public docs servers). To
 (re)create them:
@@ -109,32 +108,50 @@ opencode mcp add aegra-docs --url https://docs.aegra.dev/mcp
 opencode mcp add docs-langchain --url https://docs.langchain.com/mcp
 ```
 
-#### The `pipeline` MCP server (required on every OpenCode server)
+#### The `pipeline` MCP server (required on every agent-hosting OpenCode server — registration is automatic)
 
-Every OpenCode server that hosts agent stages (dev, testing, production) must
-reach the pipeline MCP server. On each server's machine (with `PAB_MCP_TOKEN`
-set in the OpenCode server's environment to the SAME value as `MCP_AUTH_TOKEN`
-in the pipeline's `.env`):
+Every OpenCode server that hosts agent stages (dev, testing) must reach the
+pipeline MCP server — and the system now **guarantees the registration**: the
+backend injects the `pipeline` entry into the server at **every issue's
+provisioning** (`ensure_worktree` — the first run AND every retry, on the
+server that node's agent runs on) through the OpenCode MCP API
+(`PUT /api/experimental/mcp/pipeline`, replace semantics). Drift,
+reinstalls, `opencode serve` restarts, and token rotation self-heal at the
+next node with zero operator action — no manual per-server registration
+step, no drain before deploying. What REMAINS manual, once per stack:
 
-```sh
-opencode mcp add pipeline --global \
-  --url http://<pipeline-host>:2027/mcp \
-  --header 'Authorization=Bearer {env:PAB_MCP_TOKEN}'
-```
+- **`PAB_MCP_URL`** in the pipeline's backend `.env` (§9): the address the
+  OpenCode servers use to REACH the MCP host. Co-located stack →
+  `http://127.0.0.1:2027/mcp` (the `MCP_PORT` host port + the `/mcp` path);
+  apart → the stack host's LAN/Tailscale address.
+- **`MCP_AUTH_TOKEN`** in the same backend `.env` — already required (the
+  MCP service refuses to boot without it) and already in the API process's
+  environment: the injector resolves the entry's bearer from it.
 
-The entry must disable OAuth (the bearer token IS the credential):
+Either value unset → the pipeline entry is skipped at injection with a
+clear log (agent stages cannot report) — set both for the reporting
+guarantee. `PAB_MCP_TOKEN` on the OpenCode servers' machines is only needed
+for the MANUAL registration pattern below (config-file entries) — the
+runtime injection path does not use it.
+
+The injected entry disables OAuth (the bearer token IS the credential) and
+mirrors this shape — the bearer is resolved from the backend's
+`MCP_AUTH_TOKEN` at injection time:
 
 ```jsonc
 {
-  "mcp": {
-    "servers": {
-      "pipeline": {
-        "type": "remote",
-        "url": "http://<pipeline-host>:2027/mcp",
-        "oauth": false,
-        "headers": { "Authorization": "Bearer {env:PAB_MCP_TOKEN}" }
-      }
-    }
+  // runtime registry entry — NOT a config file: OpenCode's runtime MCP
+  // registry is in-memory (nothing is written to disk; entries live "until
+  // restart" and the next issue re-injects). Verified against opencode
+  // v2.6.x: runtime entries do NOT resolve host-side {env:…} placeholders
+  // (every placeholder syntax rides through raw -> the entry lands at
+  // needs_auth), so the injector carries the literal bearer — see the
+  // security note below.
+  "pipeline": {
+    "type": "remote",
+    "url": "http://<pipeline-host>:2027/mcp",
+    "oauth": false,
+    "headers": { "Authorization": "Bearer <the stack's MCP_AUTH_TOKEN>" }
   }
 }
 ```
@@ -144,17 +161,46 @@ normalized names (`pipeline_<tool>`). The URL must be reachable FROM the
 OpenCode server (the stack's host IP on your LAN/Tailscale when the stack runs
 in Docker elsewhere); the host port is `MCP_PORT` (default 2027).
 
-**Secrets belong in the environment, not in the committed file.** The
-committed `opencode.json` / `docker-compose.override.yml` currently carry a
+Manual registration stays available as a **troubleshooting fallback** and for
+interactive (non-pipeline) sessions on the server's machine — this path DOES
+use the config-file `{env:…}` placeholder (interpolation is a config-file
+feature; set `PAB_MCP_TOKEN` in the OpenCode server's environment to the
+stack's `MCP_AUTH_TOKEN` first):
+
+```sh
+opencode mcp add pipeline --global \
+  --url http://<pipeline-host>:2027/mcp \
+  --header 'Authorization=Bearer {env:PAB_MCP_TOKEN}'
+```
+
+**Where the secret may and may not live.** The injected bearer appears in NO
+pap artifact — source, git, the store, the dashboard, or any config file on
+any disk (the runtime registry is memory-only) — and crosses the wire only on
+the authenticated backend→OpenCode API call that already carries the OpenCode
+server password (Basic auth), landing only in the OpenCode server's process
+memory. The committed `opencode.json` / `docker-compose.override.yml` carry a
 literal token and a LAN address for homelab convenience — treat that as
-provisioning debt, not the pattern. The safe pattern is the `{env:…}`
-placeholder above; rotating a live secret is an ops task, not a doc edit.
+provisioning debt, not the pattern; for config-file entries the safe pattern
+is the `{env:…}` placeholder above. Rotating a live secret is an ops task,
+not a doc edit — and rotation converges automatically (every provisioning
+re-asserts the current token).
 
 Failure modes:
 
-- **An OpenCode server without the registration**: its agents cannot call the
-  tools — the stage waits to its timeout and escalates with a message pointing
-  at `opencode mcp list`. It never completes silently.
+- **Injection fails with the reporting bus ABSENT**: provisioning fails
+  LOUDLY at the node with actionable guidance (check the server
+  URL/password — `opencode serve` prints a new one on every restart — and
+  that the pipeline MCP host is reachable). Failing early at provisioning
+  replaces the old silent 2h `AgentSignalTimeout` for a missing
+  registration. Injection fails but the entry is ALREADY registered (drift,
+  reinstall): logged, the run proceeds.
+- **`PAB_MCP_URL` or `MCP_AUTH_TOKEN` unset on the backend**: the pipeline
+  entry is skipped with a clear log (the codegraph entry still injects) —
+  agent stages cannot report until both are set.
+- **An interactive OpenCode session the pipeline never provisioned** (no
+  injection ran for it): its agents cannot call the tools — a stage waits to
+  its timeout and escalates with a message pointing at `opencode mcp list`.
+  It never completes silently.
 - **The MCP service is down**: tool calls answer with a retryable error the
   agent sees; the stage escalates on its timeout.
 - **The bus is mandatory**: agent stages fail loudly when the signal bus is
@@ -164,9 +210,9 @@ Failure modes:
   fallback cadence instead of milliseconds. Nothing new to install: the
   stack's Redis already runs for Aegra's broker; `pipeline_mcp` and the API
   service both point at it (`REDIS_URL`).
-- **Rollout note**: this changed how every agent stage reports — drain
-  in-flight issues (or cancel them) before deploying, and register the MCP
-  server on the OpenCode servers before the first run.
+- **Only the dev + test roles are injected**: the production role runs
+  shell-only sessions (verify/deploy-style — no agent, nothing to report),
+  so its server needs no registration for the pipeline.
 
 The signal bus's mechanics (registry, signal items, the halt marker, the
 agent-error marker) are in
@@ -222,8 +268,16 @@ stale or missing code.
 
 ### Details
 
-- **Initialize each worktree** (once per directory; the index builds from the
-  current checkout):
+- **Per-worktree init is AUTOMATIC**: the system runs `codegraph init` on
+  every freshly provisioned issue worktree (dev + test) during provisioning —
+  before any agent session starts — best-effort and bounded (a host without
+  the binary logs a warning and the worktree stays unindexed; agents degrade
+  to grep — never a stage failure). **The agents never initialize**: both
+  MCP surfaces are query-only by design, and the plan tier's permissions deny
+  a catch-all shell, so an agent could not run it where it would be needed.
+  Manual init remains for worktrees the system did not provision (human
+  worktrees, checkouts that predate this behavior); once per directory, the
+  index builds from the current checkout:
 
   ```sh
   codegraph init        # or: codegraph index — rebuilds from scratch
@@ -426,10 +480,15 @@ run:
 Stand up the minimal server for them: `uv run aegra dev` (§4), then
 `uv run pytest tests/test_resume.py`.
 
-**`tests/live/`** — the full live suite (~48 modules): the real stack over
+**`tests/live/`** — the full live suite (~49 modules): the real stack over
 real HTTP, with the OpenCode server itself faked by
 `tests/live/mock_opencode_server.py` (the unit suite's `MockOpenCode` handler
-wrapped in real HTTP), plus Playwright-driven dashboard modules. The gate:
+wrapped in real HTTP), plus Playwright-driven dashboard modules. ONE module
+is the exception: `test_runtime_mcp_injection_live.py` boots the locally
+installed `opencode serve` binary and a real pipeline MCP app over its own
+ephemeral state (needs only the local OpenCode + codegraph binaries — it
+proves the runtime MCP injection end-to-end: connected statuses, the
+replacement converging, no duplicate entries). The gate:
 `PAB_LIVE=1` + both endpoints healthy (`PAB_LIVE_STACK_URL` default
 `http://127.0.0.1:2097`, `PAB_LIVE_MOCK_URL` default `http://127.0.0.1:4100`);
 without it every test here SKIPS. The dashboard modules do NOT skip when the
@@ -529,8 +588,22 @@ One-time ops **per server machine**:
   from other machines, the OpenCode server must listen beyond loopback
   (`opencode serve --hostname 0.0.0.0`) with its port allowed through the
   firewall.
-- **Pipeline MCP registration**: §2 — required on all three roles, before the
-  first run on that server.
+- **Pipeline MCP URL + token**: what remains manual for the reporting bus (§2)
+  — `PAB_MCP_URL` in the backend `.env` (§9), and the stack's
+  `MCP_AUTH_TOKEN` (already required — the MCP service won't boot without it;
+  the injector resolves the pipeline entry's bearer from it). `PAB_MCP_TOKEN`
+  in each OpenCode server's environment is needed only for the MANUAL
+  registration fallback (config-file entries — §2). The registration itself
+  is automatic (injected at every issue's provisioning; required on the dev +
+  testing roles — the production role runs shell-only sessions).
+- **CodeGraph binary**: recommended on the machines hosting the dev/testing
+  OpenCode servers — the injected local entry spawns `codegraph serve --mcp`
+  (missing binary → the entry shows `failed`, agents degrade to grep,
+  provisioning is unaffected), and provisioning runs `codegraph init` on
+  every fresh worktree (§3). Co-location recipe: CodeGraph installed on the
+  machines hosting the servers; stack co-located → loopback
+  `PAB_MCP_URL=http://127.0.0.1:2027/mcp`; stack apart → the stack host's
+  LAN/Tailscale address.
 - **Playwright MCP on the testing server**: the test agent's browser checks
   drive the booted app through the Playwright MCP server — configure it in the
   testing server's OpenCode (`opencode.json` → `mcp.servers`, the same local
@@ -538,8 +611,6 @@ One-time ops **per server machine**:
   agent falls back to non-browser probes (HTTP/CLI), so a UI-only change on a
   server without Playwright reports what it could verify — and a check it
   cannot run fails the stage rather than passing silently.
-- **CodeGraph per worktree**: §3 — the dev server's workspaces (and any
-  checkout an agent reasons over) should be indexed.
 
 What the pipeline does with the servers at run time (so you know what NOT to
 set up by hand): the first work stage clones a missing repo into
@@ -548,7 +619,9 @@ set up by hand): the first work stage clones a missing repo into
 branch `issue/<slug>-<number>` + worktree on the dev server, and **publishes
 the branch to origin immediately**; the test stage gets its own worktree on
 the testing server (provisioned local-only — the test agent fetches origin and
-checks the issue branch out itself); worktrees AND the branch are removed when
+checks the issue branch out itself); **every provisioning injects the agent
+toolchain** (the `pipeline` + `codegraph` MCP entries — §2/§3) **and indexes
+the fresh worktree with CodeGraph**; worktrees AND the branch are removed when
 an issue ends (done keeps the branch; cancel/failed delete it — the merged PR
 is the record). The full lifecycle — repo resolution, branch naming/self-heal,
 worktree cleanup at every exit, the three permission tiers, the security
@@ -668,13 +741,24 @@ Environment variables (the full reference is
 | `AEGRA_URL` | dashboard, queue worker, MCP server | where the proxy / the dispatcher / the store client sends API calls |
 | `QUEUE_POLL_INTERVAL` | queue worker | seconds between dispatch ticks (default 5) |
 | `QUEUE_USER_ID` | queue worker | the store user whose queue the worker serves (default `anonymous` — Aegra's no-auth mode) |
-| `MCP_AUTH_TOKEN` | MCP server | the shared bearer token — must match `PAB_MCP_TOKEN` on the OpenCode servers (default `change-me`; SET IT) |
+| `MCP_AUTH_TOKEN` | MCP server, server (backend) | the shared bearer token — the MCP service requires it (default `change-me`; SET IT); the runtime injection resolves the pipeline entry's bearer from it too; must match `PAB_MCP_TOKEN` on the OpenCode servers for the MANUAL registration path (§2) |
 | `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
+| `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP registry at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path). Unset → the pipeline entry is skipped (agents cannot report); the entry's bearer comes from `MCP_AUTH_TOKEN` in the same `.env` |
 | `LANGGRAPH_URL` | CLI / tests | server URL for integration tests (default `http://localhost:2026`) |
 | `PAB_OPENCODE_URL` | tests | an OpenCode server the store's `pipeline/servers` must point at (pipeline-dependent integration tests) |
 
 `.env.example` documents the server-side set; the dashboard reads its own
 `dashboard/.env.local` in development (§8).
+
+**Where the backend's env comes from, per run mode**: the compose stack's API
+service passes the whole root `.env` through (`env_file:` in
+`docker-compose.yml` — no compose edit needed for new variables); `aegra dev`
+/ `aegra serve` load the same root `.env` (next to `aegra.json`) into the API
+process before uvicorn starts (python-dotenv; existing shell environment
+takes precedence, and `-e/--env-file` points at another file) — so the root
+`.env` is the single source for dev runs and the stack alike. The
+queue worker / MCP server services carry their own variables explicitly
+(`docker-compose.override.yml`).
 
 ## 10. Verification checklist
 
@@ -706,107 +790,8 @@ uv run pytest                # unit suite green (live suites skip without the ga
   (the MCP tools should answer) or mention a topic such as human-in-the-loop —
   the `aegra` or `langchain-build-agent` skill should be offered automatically;
   ask it a code question — the `codegraph` tools should answer from the index.
-- (Optional, §11) with QMD enabled: `qmd status` is healthy and a known
-  documentation query returns the right source.
-
-## 11. Optional: QMD documentation search (pilot)
-
-### Why
-
-[QMD](https://github.com/tobi/qmd) is an on-device hybrid search engine for
-Markdown (BM25 + vector + local LLM reranking, all local GGUF models). PAB's
-agents repeatedly re-discover the same documentation and reports; a curated
-QMD index over the repo's prose answers those lookups in one fast local call,
-with no remote service. This section is a **pilot**: everything here is
-optional, off by default, and must never become a hard dependency — a stage
-with no QMD installed must be completely unaffected. The evaluation that
-produced this section (QMD vs Mem0 vs Hindsight) is in
-[report/2026-12-22-issue-57-qmd-mem0-hindsight.md](report/2026-12-22-issue-57-qmd-mem0-hindsight.md).
-
-The division of labor with CodeGraph (§3): **QMD is for prose** — README,
-`docs/`, research and incident reports — and **CodeGraph stays the tool for
-code** — symbols, call paths, blast radius. QMD is retrieval, not memory: it
-finds what is already on disk, it does not remember anything across sessions.
-
-### Details
-
-- **Requirement**: Node.js >= 22. Pin the pilot to `@tobilu/qmd` v2.9.0
-  (MIT) — do not float the version:
-
-  ```sh
-  npm install -g @tobilu/qmd@2.9.0
-  qmd doctor          # runtime, sqlite-vec, embedding fingerprints, model probe
-  ```
-
-- **One collection per host, over the CANONICAL checkout** — never a
-  worktree (issue worktrees are disposable sandboxes that appear and
-  disappear; the index follows the default branch). Curate it: Markdown
-  only, nothing secret:
-
-  ```sh
-  # root-level entry points
-  qmd collection add <canonical-checkout> --name pab-root --mask "README.md,AGENTS.md"
-  # the documentation tree
-  qmd collection add <canonical-checkout>/docs --name pab-docs --mask "**/*.md"
-  ```
-
-  The `**/*.md` mask keeps non-Markdown files (including `.env*`) out of the
-  index; QMD additionally skips `node_modules`, `.git`, `.cache`, `vendor`,
-  `dist`, and `build` by default. If you later add directories, keep them
-  curated — a broad index can silently pick up secrets or generated files.
-
-- **Context** (helps the search and is returned with each match):
-
-  ```sh
-  qmd context add qmd://pab-root "plan-approve-build entry points (README, agent conventions)"
-  qmd context add qmd://pab-docs "plan-approve-build setup, architecture, and research/incident reports"
-  ```
-
-- **Build and verify**:
-
-  ```sh
-  qmd update              # index (or re-index) all collections
-  qmd embed               # vector embeddings for semantic search (idempotent)
-  qmd status              # health, collections, contexts
-  qmd query "how do agents report their stage results" -c pab-docs
-  ```
-
-  The last query should surface `docs/architecture.md` (the reporting
-  contract) or `docs/setup.md` §2. `qmd search` is BM25-only (fast),
-  `qmd vsearch` vector-only, `qmd query` the full hybrid pipeline — agents
-  should use `query`.
-
-- **Agent access**: the committed `opencode.json` ships the `qmd` MCP entry
-  **off by default** (`"disabled": true`), so a missing global install
-  can never make OpenCode attempt to spawn it. To enable on a host, set
-  `"disabled": false` (or remove the key) for the `qmd` entry (OpenCode
-  hot-reloads the file), then `opencode mcp list` should show it connected.
-  Use `disabled`, not an `enabled` field: OpenCode v2's config schema has
-  no `enabled` property on MCP entries, so an `"enabled": false` entry is
-  ignored and the server is still spawn-attempted (shows `failed` in
-  `opencode mcp list` when the binary is missing). The tools are
-  `query`, `get`, `multi_get`, `status`, `metadata`; agents may also drive
-  the CLI directly (`qmd query "..." --json`). On a host running several
-  OpenCode servers, prefer the shared HTTP daemon so the GGUF models load
-  once instead of per client:
-
-  ```sh
-  qmd mcp --http --daemon   # localhost:8181; stop with: qmd mcp stop
-  ```
-
-  and point the entry at it as a remote server (`http://localhost:8181/mcp`).
-
-- **Keeping it fresh**: after `origin/main` moves, sync the canonical
-  checkout (e.g. `git pull --ff-only`) and run `qmd update && qmd embed`.
-  QMD can run a refresh hook before every `qmd update` — only set it on a
-  checkout nothing else moves, because a non-zero exit aborts the whole
-  update:
-
-  ```sh
-  qmd collection update-cmd pab-docs 'git pull --ff-only'
-  ```
-
-- **Pilot exit criteria** (record the verdict in the report above): a known
-  documentation query returns the correct source; stage execution is
-  unaffected when QMD is absent or disabled; measured query latency and
-  stage duration are no worse than baseline; no secrets are indexed.
+- Start an issue: the backend injected the toolchain at provisioning — the
+  agent's session sees the `pipeline_*` reporting tools + the codegraph tools
+  on the role's server (§2), and `codegraph status` is healthy in the
+  provisioned worktree (§3). A missing reporting bus fails the stage loudly
+  at provisioning with actionable guidance — never a silent timeout.

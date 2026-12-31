@@ -10,6 +10,13 @@ skips the deploy), hard-failure escalation, and session/worktree reuse.
 
 from __future__ import annotations
 
+import base64
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -18,9 +25,23 @@ from mock_opencode import FakeStore as _FakeStore
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
 from plan_approve_build.nodes.agents import (
+    CODEGRAPH_INIT_TIMEOUT_SECS,
+    _init_codegraph,
     ensure_worktree,
     issue_branch_candidates,
     issue_branch_name,
+)
+from plan_approve_build.opencode.client import (
+    OpenCodeClient,
+    OpenCodeError,
+    OpenCodeTimeout,
+)
+from plan_approve_build.opencode.mcp_config import (
+    CODEGRAPH_SERVER,
+    PIPELINE_SERVER,
+    codegraph_config,
+    ensure_mcp_servers,
+    pipeline_config,
 )
 from plan_approve_build.pipeline_schema import PipelineConfig
 
@@ -5171,6 +5192,496 @@ def test_test_role_reuses_the_worktree_by_flat_directory_name():
     )
     assert updates2["test_worktree"] == shell_dir
     assert mock2.worktree_names == []
+
+
+# --------------------------------------------------------------------------
+# Worktree toolchain: MCP injection + CodeGraph init (issue pab-pipeline-mcp-2)
+# --------------------------------------------------------------------------
+
+
+def _toolchain_state(**extra) -> dict:
+    """The state shape the toolchain pins provision with (the test role's:
+    the branch exists, the selections are set, no worktree yet)."""
+    state = {
+        "repo": "demo",
+        "branch": "issue/add-rate-limiting-31",
+        "base_branch": "main",
+        "target_branch": "main",
+    }
+    state.update(extra)
+    return state
+
+
+def _init_commands(mock) -> list[dict]:
+    """The recorded ``codegraph init`` shell runs (command + cwd)."""
+    return [s for s in mock.shells.values() if s.get("command") == "codegraph init"]
+
+
+def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
+    """Every provisioning call PUTs the pipeline + codegraph MCP entries on
+    THE ROLE's server (the request log's host proves which) with the
+    repo-mirrored shapes — the pipeline entry carries PAB_MCP_URL + the
+    bearer resolved from the backend's OWN MCP_AUTH_TOKEN env (the runtime
+    registry cannot interpolate host-side placeholders, mcp_config.py), the
+    codegraph entry keeps ``codemode: false`` — and the fresh worktree gets
+    its CodeGraph init (cwd = the worktree) before any agent session
+    starts."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        {"repo": "demo", "base_branch": "main", "target_branch": "main"},
+        services,
+        role="dev",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["branch"] == "issue/add-rate-limiting-31"
+    assert updates["worktree"] == "/wt/0"
+    # The injection landed on the DEV server, both entries.
+    assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
+    assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
+    bodies = {p["name"]: p["config"] for p in mock.mcp_puts}
+    assert bodies["pipeline"]["url"] == "http://pab-host:2027/mcp"
+    assert bodies["pipeline"]["oauth"] is False
+    assert (
+        bodies["pipeline"]["headers"]["Authorization"]
+        == "Bearer test-stack-token"
+    )
+    assert "{env:" not in json.dumps(bodies["pipeline"])
+    assert bodies["codegraph"]["codemode"] is False
+    # The CodeGraph init ran in the fresh worktree (the worktree API path).
+    inits = _init_commands(mock)
+    assert len(inits) == 1
+    assert inits[0]["cwd"] == "/wt/0"
+
+
+def test_ensure_worktree_injects_on_the_test_server_and_skips_pipeline_without_url(
+    monkeypatch,
+):
+    """The test role gets its OWN server's injection (the mock-test host),
+    and with PAB_MCP_URL unset the pipeline entry is skipped while the
+    codegraph entry still injects — no crash, the worktree still gets
+    indexed."""
+    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        _toolchain_state(),
+        services,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["test_worktree"]
+    assert [p["name"] for p in mock.mcp_puts] == ["codegraph"]
+    assert "PUT mock-test/api/experimental/mcp/codegraph" in mock.requests
+    assert "PUT mock-test/api/experimental/mcp/pipeline" not in mock.requests
+    inits = _init_commands(mock)
+    assert len(inits) == 1
+    assert inits[0]["cwd"] == updates["test_worktree"]
+
+
+def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch):
+    """The injection runs BEFORE the already-set-up early returns (mid-issue
+    restarts, config drift, and reinstalls heal at the next node — a
+    resumed agent re-gets its tools with zero operator action), while the
+    slow path's CodeGraph init does NOT run there (the worktree exists and
+    is already indexed). The returned updates stay empty."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        _toolchain_state(worktree="/wt/9"),
+        services,
+        role="dev",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates == {}
+    assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
+    assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
+    assert _init_commands(mock) == []
+
+
+def test_ensure_worktree_skips_pipeline_without_the_token(monkeypatch):
+    """MCP_AUTH_TOKEN unset (URL set): the skip ladder — the runtime entry
+    cannot carry the reporting bus without its bearer (the registry cannot
+    resolve a host-side placeholder), so the pipeline entry is skipped with
+    a clear log while the codegraph entry still injects."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.delenv("MCP_AUTH_TOKEN", raising=False)
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        _toolchain_state(),
+        services,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["test_worktree"]
+    assert [p["name"] for p in mock.mcp_puts] == ["codegraph"]
+    assert "PUT mock-test/api/experimental/mcp/pipeline" not in mock.requests
+
+
+def test_codegraph_init_failure_never_breaks_provisioning(monkeypatch):
+    """A non-zero ``codegraph init`` (missing binary, broken index) is a
+    warning, never a stage failure — the Playwright posture: provisioning
+    succeeds, the agents degrade to grep."""
+    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    services, mock, gh = mock_services()
+
+    def handler(command, cwd):
+        if command == "codegraph init":
+            return 127, "codegraph: command not found"
+        return None  # every other command: the default simulator
+
+    mock.shell_handler = handler
+    updates = ensure_worktree(
+        {"repo": "demo", "base_branch": "main", "target_branch": "main"},
+        services,
+        role="dev",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["worktree"] == "/wt/0"  # provisioning succeeded anyway
+    assert len(_init_commands(mock)) == 1
+
+
+def test_init_codegraph_command_shape_and_swallows_every_failure(caplog):
+    """``_init_codegraph``: the exact command (``codegraph init``) + the
+    worktree cwd + the 300s bound; non-zero exit, timeout, and ANY
+    exception are warning logs — never raises (the init attempt IS the
+    binary-presence check)."""
+
+    class _Scripted:
+        def __init__(self, result=None, exc=None):
+            self.result = result
+            self.exc = exc
+            self.calls: list[tuple] = []
+
+        def run_shell_command(self, command, *, cwd=None, timeout=None):
+            self.calls.append((command, cwd, timeout))
+            if self.exc is not None:
+                raise self.exc
+            return self.result
+
+    # The happy shape: the command, the directory, the bound.
+    client = _Scripted(result=(0, "indexed"))
+    _init_codegraph(client, "/wt/1")
+    assert client.calls == [
+        ("codegraph init", "/wt/1", CODEGRAPH_INIT_TIMEOUT_SECS)
+    ]
+    assert CODEGRAPH_INIT_TIMEOUT_SECS == 300.0
+
+    # Non-zero exit + timeout + a generic spawn failure: warnings only.
+    with caplog.at_level(logging.WARNING, logger="plan_approve_build.nodes.agents"):
+        _init_codegraph(_Scripted(result=(1, "not found")), "/wt/1")
+        _init_codegraph(_Scripted(exc=OpenCodeTimeout("timed out")), "/wt/1")
+        _init_codegraph(_Scripted(exc=RuntimeError("spawn failed")), "/wt/1")
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 3
+    assert all("unindexed" in w for w in warnings)
+
+
+def test_ensure_worktree_without_services_raises_even_when_set_up():
+    """The services guard sits at the TOP of ensure_worktree (before the
+    early returns): without the OpenCode services a run can neither
+    provision nor re-assert the toolchain — it fails loudly in EVERY
+    shape, set-up or not."""
+    with pytest.raises(RuntimeError, match="OpenCode services not configured"):
+        ensure_worktree(
+            _toolchain_state(worktree="/wt/9"),
+            None,
+            role="dev",
+            thread_id="31",
+            title="Add rate limiting",
+            issue=ISSUE,
+        )
+
+
+# --------------------------------------------------------------------------
+# The runtime MCP injection unit pins — opencode/mcp_config.py + the two
+# client routes. Server-free, next to the ensure_worktree integration pins
+# above: the integration pins prove the WIRING (which server, when, the skip
+# ladder through the real graph); these pin the INJECTED entry shapes and
+# the failure contract at the unit level. (The committed opencode config
+# itself is deliberately NOT test-pinned — review feedback: no tests for
+# the opencode config.)
+# --------------------------------------------------------------------------
+
+_URL = "http://pab-host:2027/mcp"
+_TOKEN = "stack-bearer-token"
+
+
+def _ensure(client: Any, **kwargs: Any) -> str:
+    """ensure_mcp_servers with the happy pair pre-filled (tests override)."""
+    opts: dict[str, Any] = {"url": _URL, "token": _TOKEN}
+    opts.update(kwargs)
+    return ensure_mcp_servers(client, **opts)
+
+
+def test_pipeline_entry_mirrors_the_repo_shape_with_the_caller_resolved_bearer():
+    """The entry is the repo-mirrored remote shape; the Authorization header
+    is EXACTLY the bearer the caller passed (resolved from MCP_AUTH_TOKEN by
+    the backend) — the builder embeds ONLY what it is given. Verified
+    constraint: the runtime registry does not interpolate ``{env:…}``
+    (opencode v2.6.x) — a placeholder entry lands at ``needs_auth`` and the
+    reporting guarantee dies silently."""
+    # Two distinct tokens, two faithful headers: no placeholder, no default,
+    # no baked-in secret.
+    entry = pipeline_config(_URL, _TOKEN)
+    assert entry == {
+        "type": "remote",
+        "url": _URL,
+        "oauth": False,
+        "headers": {"Authorization": f"Bearer {_TOKEN}"},
+    }
+    other = pipeline_config(_URL, "another-token")
+    assert other["headers"]["Authorization"] == "Bearer another-token"
+    # The serialized entry carries one Bearer and zero placeholder syntax.
+    blob = json.dumps(entry)
+    assert blob.count("Bearer") == 1
+    assert "{env:" not in blob
+    assert "${" not in blob
+    # No known secret is baked into the module source (the token arrives
+    # per call from the caller's environment).
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "plan_approve_build"
+        / "opencode"
+        / "mcp_config.py"
+    ).read_text(encoding="utf-8")
+    for secret in ("change-me", "pab96", _TOKEN):
+        assert secret not in source
+
+
+def test_codegraph_entry_shape():
+    """The injected codegraph entry: local, ``codegraph serve --mcp``,
+    enabled, ``codemode: false`` — the flat ``codegraph_codegraph_explore``
+    names the root AGENTS.md convention relies on (Code Mode would put them
+    behind a catalog lookup)."""
+    assert codegraph_config() == {
+        "type": "local",
+        "command": ["codegraph", "serve", "--mcp"],
+        "disabled": False,
+        "codemode": False,
+    }
+
+
+class _FakeClient:
+    """Records ``add_mcp_server`` calls; scripts PUT failures, the registry
+    listing's shape, and a listing error (the unreachable server)."""
+
+    def __init__(
+        self,
+        *,
+        fail: set[str] = frozenset(),
+        listing: Any = None,
+        list_error: Exception | None = None,
+    ):
+        self.puts: list[tuple[str, dict]] = []
+        self.fail = set(fail)
+        self.listing = listing  # None -> derived from the successful puts
+        self.list_error = list_error
+        self.list_calls = 0
+
+    def add_mcp_server(self, name: str, config: dict) -> None:
+        self.puts.append((name, config))
+        if name in self.fail:
+            raise OpenCodeError(500, "mcp add failed (fake)")
+
+    def list_mcp_servers(self) -> Any:
+        self.list_calls += 1
+        if self.list_error is not None:
+            raise self.list_error
+        if self.listing is not None:
+            return self.listing
+        return [{"name": n, "status": {"status": "connected"}} for n, _ in self.puts]
+
+
+def test_happy_path_is_exactly_two_puts_and_no_listing():
+    client = _FakeClient()
+    outcome = _ensure(client)
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+    assert client.list_calls == 0  # the happy path never re-checks
+    bodies = dict(client.puts)
+    assert bodies[PIPELINE_SERVER] == pipeline_config(_URL, _TOKEN)
+    assert bodies[PIPELINE_SERVER]["headers"]["Authorization"] == f"Bearer {_TOKEN}"
+    assert bodies[CODEGRAPH_SERVER] == codegraph_config()
+    assert PIPELINE_SERVER in outcome and CODEGRAPH_SERVER in outcome
+
+
+@pytest.mark.parametrize("url", [None, "", "   "])
+def test_url_unset_skips_pipeline_codegraph_still_injects(url):
+    """PAB_MCP_URL unset -> the pipeline entry is SKIPPED with a clear log
+    (the outcome says so); the codegraph entry still injects; no crash."""
+    client = _FakeClient()
+    outcome = _ensure(client, url=url)
+    assert [name for name, _ in client.puts] == [CODEGRAPH_SERVER]
+    assert "skipped" in outcome and "PAB_MCP_URL" in outcome
+    assert CODEGRAPH_SERVER in outcome
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_token_unset_skips_pipeline_codegraph_still_injects(token):
+    """MCP_AUTH_TOKEN unset -> the same skip ladder: the runtime entry
+    cannot carry the reporting bus without its bearer (and the registry
+    cannot resolve a host-side placeholder to supply it), so the pipeline
+    entry is skipped with a clear log; codegraph still injects."""
+    client = _FakeClient()
+    outcome = _ensure(client, token=token)
+    assert [name for name, _ in client.puts] == [CODEGRAPH_SERVER]
+    assert "skipped" in outcome and "MCP_AUTH_TOKEN" in outcome
+
+
+def test_both_unset_names_both_in_the_skip():
+    client = _FakeClient()
+    outcome = ensure_mcp_servers(client, url=None, token=None)
+    assert [name for name, _ in client.puts] == [CODEGRAPH_SERVER]
+    assert "PAB_MCP_URL" in outcome and "MCP_AUTH_TOKEN" in outcome
+
+
+def test_invalid_url_fails_loudly():
+    """The URL is operator-set env, validated http(s): anything else is a
+    loud, actionable error (not a confusing downstream failure)."""
+    client = _FakeClient()
+    with pytest.raises(RuntimeError, match="http"):
+        ensure_mcp_servers(client, url="ftp://pab-host/mcp", token=_TOKEN)
+    assert client.puts == []
+
+
+def test_put_fails_pipeline_absent_raises_loudly_before_codegraph():
+    """The loud case: the PUT failed AND the re-check confirms the entry is
+    ABSENT — the agents would have no way to report, so provisioning fails
+    here (actionable guidance + the URL) instead of the node burning its
+    2h signal timeout. The codegraph PUT is never attempted (the node is
+    failing anyway)."""
+    client = _FakeClient(fail={PIPELINE_SERVER}, listing=[])
+    with pytest.raises(RuntimeError) as excinfo:
+        _ensure(client)
+    message = str(excinfo.value)
+    assert "cannot inject" in message
+    assert _URL in message
+    assert client.list_calls == 1  # the presence re-check ran
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER]
+
+
+def test_put_fails_pipeline_present_proceeds():
+    """PUT failed but the entry is registered (drift/reinstall left it):
+    log + proceed — the tools are there."""
+    client = _FakeClient(
+        fail={PIPELINE_SERVER},
+        listing=[{"name": PIPELINE_SERVER, "status": {"status": "connected"}}],
+    )
+    outcome = _ensure(client)
+    assert "pre-existing" in outcome
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+
+
+def test_listing_shape_mapping_counts_as_present():
+    """The presence check tolerates the name -> status mapping shape too
+    (the envelope varies across OpenCode versions)."""
+    client = _FakeClient(
+        fail={PIPELINE_SERVER},
+        listing={PIPELINE_SERVER: {"status": {"status": "failed"}}},
+    )
+    outcome = _ensure(client)
+    assert "pre-existing" in outcome
+
+
+def test_recheck_failure_is_loud_too():
+    """PUT failed and the re-check failed too (the server is unreachable):
+    presence is UNCONFIRMED — loud failure (the node's normal path), never
+    a silent proceed."""
+    client = _FakeClient(
+        fail={PIPELINE_SERVER}, list_error=OpenCodeError(0, "connection refused")
+    )
+    with pytest.raises(RuntimeError, match="re-check"):
+        _ensure(client)
+
+
+def test_codegraph_failure_is_never_fatal():
+    """A host without the codegraph binary (or any mcp-add hiccup) degrades:
+    the outcome says so, provisioning proceeds — the agents fall back to
+    grep (the OpenCode spawn failure shows as a ``failed`` status there)."""
+    client = _FakeClient(fail={CODEGRAPH_SERVER})
+    outcome = _ensure(client)
+    assert CODEGRAPH_SERVER in outcome and "failed" in outcome
+    assert PIPELINE_SERVER in outcome
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+
+
+def _recording_client(seen: dict, payload: Any, status: int = 204) -> OpenCodeClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["raw_path"] = request.url.raw_path
+        seen["auth"] = request.headers.get("authorization", "")
+        seen["body"] = json.loads(request.content) if request.content else None
+        if status == 204:
+            return httpx.Response(204)
+        return httpx.Response(status, json=payload)
+
+    return OpenCodeClient(
+        "http://mock-server", "pw", transport=httpx.MockTransport(handler)
+    )
+
+
+def test_add_mcp_server_puts_the_config_envelope_with_basic_auth():
+    seen: dict = {}
+    client = _recording_client(seen, None)
+    assert client.add_mcp_server(PIPELINE_SERVER, pipeline_config(_URL, _TOKEN)) is None
+    assert seen["method"] == "PUT"
+    assert seen["raw_path"] == b"/api/experimental/mcp/pipeline"
+    assert seen["body"] == {"config": pipeline_config(_URL, _TOKEN)}
+    expected = "Basic " + base64.b64encode(b"opencode:pw").decode()
+    assert seen["auth"] == expected
+
+
+def test_add_mcp_server_url_encodes_the_name():
+    """The name rides the path like the other path params — percent-encoded
+    (a server name with a space must not break the route)."""
+    seen: dict = {}
+    client = _recording_client(seen, None)
+    client.add_mcp_server("my server", {"type": "remote", "url": _URL})
+    assert seen["raw_path"] == b"/api/experimental/mcp/my%20server"
+
+
+def test_list_mcp_servers_unwraps_the_location_data_envelope():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["path"] = request.url.path
+        return httpx.Response(
+            200,
+            json={
+                "location": {"directory": "/repo"},
+                "data": [{"name": PIPELINE_SERVER, "status": {"status": "connected"}}],
+            },
+        )
+
+    client = OpenCodeClient(
+        "http://mock-server", "pw", transport=httpx.MockTransport(handler)
+    )
+    listing = client.list_mcp_servers()
+    assert seen["method"] == "GET"
+    assert seen["path"] == "/api/mcp"
+    assert listing == [{"name": PIPELINE_SERVER, "status": {"status": "connected"}}]
+
+
+def test_list_mcp_servers_raises_on_non_2xx():
+    seen: dict = {}
+    client = _recording_client(seen, {"message": "boom"}, status=500)
+    with pytest.raises(OpenCodeError) as excinfo:
+        client.list_mcp_servers()
+    assert excinfo.value.status == 500
 
 
 def test_fence_pins_the_slashed_issue_branch():

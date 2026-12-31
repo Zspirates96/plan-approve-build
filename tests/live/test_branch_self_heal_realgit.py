@@ -103,11 +103,28 @@ class RealGitClient:
 
     def __init__(self) -> None:
         self.commands: list[str] = []
+        # Keep the full call shape (cwd + timeout) for the provisioning
+        # toolchain pins; ``commands`` remains the command-text history.
+        self.calls: list[dict] = []
 
-    def run_shell_command(self, command: str, cwd: str | None = None) -> tuple[int, str]:
+    def run_shell_command(
+        self,
+        command: str,
+        cwd: str | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[int, str]:
         self.commands.append(command)
+        self.calls.append(
+            {"command": command, "cwd": cwd, "timeout": timeout}
+        )
         proc = subprocess.run(
-            command, shell=True, cwd=cwd, capture_output=True, text=True, timeout=60
+            command,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout if timeout is not None else 60,
         )
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
@@ -235,6 +252,16 @@ def test_self_heal_resets_branch_to_base_on_real_git(harness: Harness):
     assert branch_line.split()[0] == base_sha
     # The reset went through force-update, not a silent reuse.
     assert any(c.startswith(f"git branch -f {BRANCH} ") for c in harness.client.commands)
+    # The fresh shell-fallback worktree was indexed before any agent could
+    # run, with the real worktree directory and the production timeout bound.
+    inits = [
+        call
+        for call in harness.client.calls
+        if call["command"] == "codegraph init"
+    ]
+    assert len(inits) == 1
+    assert inits[0]["cwd"] == result["worktree"]
+    assert inits[0]["timeout"] == 300.0
 
 
 def test_held_branch_is_reused_not_reset_on_real_git(harness: Harness):

@@ -12,6 +12,8 @@ Covers the routes the pipeline needs:
 - shell: run a command, poll status, read output
 - worktrees: per-issue checkouts (list/create/remove)
 - projects: locate the repo on a server (worktree creation needs projectID)
+- mcp: runtime MCP-server registry (the agent toolchain injection —
+  ``opencode/mcp_config.py``; add/replace a server, list the registry)
 - permissions: list pending requests, reply (orchestrator policy)
 
 Auth is HTTP Basic with the server password (``opencode serve`` prints it at
@@ -610,6 +612,31 @@ class OpenCodeClient:
             if canonical == target:
                 return project
         return None
+
+    # -- mcp ------------------------------------------------------------------
+
+    def add_mcp_server(self, name: str, config: dict) -> None:
+        """Add (or REPLACE) an MCP server at runtime
+        (``PUT /api/experimental/mcp/{name}``, body ``{"config": ...}``) —
+        the server connects it immediately. The replace semantics are what
+        makes the per-issue injection self-healing (drift/reinstall/restart
+        correct at the next run); the config shapes live in
+        :mod:`plan_approve_build.opencode.mcp_config`. Answers 204.
+        """
+        self._request(
+            "PUT", f"/api/experimental/mcp/{quote(name, safe='')}",
+            json={"config": config},
+        )
+
+    def list_mcp_servers(self) -> Any:
+        """The server's MCP registry (``GET /api/mcp``) — the configured MCP
+        servers with their connection status (``connected`` / ``pending`` /
+        ``failed`` / ``needs_auth`` / ``disabled``), unwrapped from the API's
+        ``{location, data}`` envelope. The payload's inner shape varies by
+        OpenCode version (a listing or a name -> status mapping); presence
+        checks go through :func:`mcp_config._server_names`, which tolerates
+        both. The verification probe behind the injection failure contract."""
+        return self._unwrap(self._request("GET", "/api/mcp"))
 
     # -- permissions -----------------------------------------------------------------
 
