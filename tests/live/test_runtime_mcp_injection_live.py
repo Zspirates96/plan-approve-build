@@ -111,6 +111,30 @@ def _stop(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=5)
 
 
+def _assert_no_token_on_disk(root: Path, token: str) -> None:
+    """The runtime injection must not persist its literal bearer.
+
+    Scan every file beneath the isolated OpenCode root (config, data, state,
+    logs, and any SQLite database) in chunks. The assertion never includes the
+    token in its failure message.
+    """
+    needle = token.encode("utf-8")
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        with path.open("rb") as handle:
+            previous = b""
+            while chunk := handle.read(1024 * 1024):
+                window = previous + chunk
+                if needle in window:
+                    pytest.fail(
+                        "the literal pipeline bearer was persisted beneath the "
+                        f"ephemeral OpenCode root: {path}",
+                        pytrace=False,
+                    )
+                previous = window[-(len(needle) - 1):] if len(needle) > 1 else b""
+
+
 def _status_by_name(client: OpenCodeClient) -> dict[str, dict]:
     listing = client.list_mcp_servers()
     if not isinstance(listing, list):
@@ -236,6 +260,7 @@ def runtime_stack():
                 "pipeline_url": pipeline_url,
                 "replacement_url": replacement_url,
                 "token": token,
+                "root": root,
                 "process": proc,
             }
         finally:
@@ -294,5 +319,10 @@ def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
         names = [entry.get("name") for entry in client.list_mcp_servers()]
         assert names.count("pipeline") == 1
         assert names.count("codegraph") == 1
+
+        # The literal bearer is allowed only in the OpenCode server's runtime
+        # registry / request path — never in its config, data, state, logs, or
+        # any other file beneath the isolated ephemeral root.
+        _assert_no_token_on_disk(runtime_stack["root"], runtime_stack["token"])
     finally:
         client.close()
