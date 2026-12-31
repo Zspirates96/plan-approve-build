@@ -2,11 +2,28 @@
 
 The unit suite intercepts ``PUT /api/experimental/mcp/{server}`` at the
 transport level, so it can prove the request shape but cannot prove that the
-installed OpenCode release accepts that shape, resolves the documented
-``{env:PAB_MCP_TOKEN}`` placeholder, and exposes the resulting tools. This
-module boots the real ``opencode serve`` binary and the real pipeline MCP
-server, injects through the production client/config code, and checks the
-observable registry status.
+installed OpenCode release accepts that shape and exposes the resulting
+tools. This module boots the real ``opencode serve`` binary and the real
+pipeline MCP server, injects through the production client/config code, and
+checks the observable registry status.
+
+WHAT "connected" PROVES HERE (and why the injector carries the literal
+bearer): against a real ``opencode serve`` v2.6.x, the runtime MCP registry
+does NOT resolve host-side ``{env:…}`` placeholders — every placeholder
+syntax (``{env:VAR}``, ``${env:VAR}``, ``${VAR}``, ``$env:VAR``) rides
+through raw and the entry lands at ``needs_auth`` (HTTP 401 from the MCP
+host), while a literal header connects; the config-patch route
+(``experimental.config.update``) does not accept ``mcp`` fields at all. The
+production injector therefore carries the stack bearer resolved from the
+backend's OWN environment (``MCP_AUTH_TOKEN`` — exactly what this fixture
+passes), and a connected status proves the full chain: the authenticated
+runtime PUT, the entry's registration, and a completed AUTHENTICATED MCP
+handshake against the real pipeline app with that bearer. The token's
+exposure stays narrow by construction: it lands only in the OpenCode
+server's IN-MEMORY runtime registry (no config file on disk — verified;
+entries live "until restart", and the next issue re-injects with the
+current token, so rotation self-heals), and it never appears in pap
+source, git, the store, the dashboard, or prompts.
 
 It lives under ``tests/live`` and is therefore skipped by the unit suite. Set
 ``PAB_LIVE=1`` and boot the documented stack when running the complete live
@@ -234,14 +251,18 @@ def runtime_stack():
 def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
     """Production injection reaches a real server and yields usable toolchains.
 
-    The pipeline entry intentionally contains only the ``{env:…`` placeholder.
-    A connected status proves that the real OpenCode process resolved it using
-    its own ``PAB_MCP_TOKEN`` environment and completed an authenticated MCP
-    handshake; a literal token would defeat the security requirement.
+    The injector carries the stack bearer resolved from the backend's
+    environment (the runtime registry cannot interpolate host-side
+    ``{env:…}`` placeholders on this OpenCode version — module docstring).
+    A connected status proves the full chain: the authenticated runtime PUT,
+    the entry's registration, and a completed authenticated MCP handshake
+    against the real pipeline app with that bearer.
     """
     client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
     try:
-        outcome = ensure_mcp_servers(client, url=runtime_stack["pipeline_url"])
+        outcome = ensure_mcp_servers(
+            client, url=runtime_stack["pipeline_url"], token=runtime_stack["token"]
+        )
         assert "pipeline" in outcome
         assert "codegraph" in outcome
 
@@ -259,7 +280,9 @@ def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
         # production injector with a different healthy reporting-bus URL must
         # converge on the replacement. The entry counts prove no duplicates.
         replacement_outcome = ensure_mcp_servers(
-            client, url=runtime_stack["replacement_url"]
+            client,
+            url=runtime_stack["replacement_url"],
+            token=runtime_stack["token"],
         )
         assert "pipeline" in replacement_outcome
         replaced = _wait_for_statuses(

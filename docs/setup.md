@@ -116,36 +116,42 @@ backend injects the `pipeline` entry into the server at **every issue's
 provisioning** (`ensure_worktree` — the first run AND every retry, on the
 server that node's agent runs on) through the OpenCode MCP API
 (`PUT /api/experimental/mcp/pipeline`, replace semantics). Drift,
-reinstalls, and `opencode serve` restarts self-heal at the next node with
-zero operator action — no manual per-server registration step, no drain
-before deploying. What REMAINS manual, once per OpenCode server machine:
+reinstalls, `opencode serve` restarts, and token rotation self-heal at the
+next node with zero operator action — no manual per-server registration
+step, no drain before deploying. What REMAINS manual, once per stack:
 
-- **`PAB_MCP_TOKEN`** in the OpenCode server's environment, set to the SAME
-  value as `MCP_AUTH_TOKEN` in the pipeline's `.env`: the injected entry's
-  Authorization header is the `{env:PAB_MCP_TOKEN}` placeholder, which
-  OpenCode resolves from the server's OWN environment — the secret never
-  passes through pap, the store, or any config file.
 - **`PAB_MCP_URL`** in the pipeline's backend `.env` (§9): the address the
   OpenCode servers use to REACH the MCP host. Co-located stack →
   `http://127.0.0.1:2027/mcp` (the `MCP_PORT` host port + the `/mcp` path);
-  apart → the stack host's LAN/Tailscale address. Unset → the pipeline entry
-  is skipped at injection (agent stages cannot report) — set it for the
-  reporting guarantee.
+  apart → the stack host's LAN/Tailscale address.
+- **`MCP_AUTH_TOKEN`** in the same backend `.env` — already required (the
+  MCP service refuses to boot without it) and already in the API process's
+  environment: the injector resolves the entry's bearer from it.
+
+Either value unset → the pipeline entry is skipped at injection with a
+clear log (agent stages cannot report) — set both for the reporting
+guarantee. `PAB_MCP_TOKEN` on the OpenCode servers' machines is only needed
+for the MANUAL registration pattern below (config-file entries) — the
+runtime injection path does not use it.
 
 The injected entry disables OAuth (the bearer token IS the credential) and
-mirrors this shape:
+mirrors this shape — the bearer is resolved from the backend's
+`MCP_AUTH_TOKEN` at injection time:
 
 ```jsonc
 {
-  "mcp": {
-    "servers": {
-      "pipeline": {
-        "type": "remote",
-        "url": "http://<pipeline-host>:2027/mcp",
-        "oauth": false,
-        "headers": { "Authorization": "Bearer {env:PAB_MCP_TOKEN}" }
-      }
-    }
+  // runtime registry entry — NOT a config file: OpenCode's runtime MCP
+  // registry is in-memory (nothing is written to disk; entries live "until
+  // restart" and the next issue re-injects). Verified against opencode
+  // v2.6.x: runtime entries do NOT resolve host-side {env:…} placeholders
+  // (every placeholder syntax rides through raw -> the entry lands at
+  // needs_auth), so the injector carries the literal bearer — see the
+  // security note below.
+  "pipeline": {
+    "type": "remote",
+    "url": "http://<pipeline-host>:2027/mcp",
+    "oauth": false,
+    "headers": { "Authorization": "Bearer <the stack's MCP_AUTH_TOKEN>" }
   }
 }
 ```
@@ -156,7 +162,10 @@ OpenCode server (the stack's host IP on your LAN/Tailscale when the stack runs
 in Docker elsewhere); the host port is `MCP_PORT` (default 2027).
 
 Manual registration stays available as a **troubleshooting fallback** and for
-interactive (non-pipeline) sessions on the server's machine:
+interactive (non-pipeline) sessions on the server's machine — this path DOES
+use the config-file `{env:…}` placeholder (interpolation is a config-file
+feature; set `PAB_MCP_TOKEN` in the OpenCode server's environment to the
+stack's `MCP_AUTH_TOKEN` first):
 
 ```sh
 opencode mcp add pipeline --global \
@@ -164,11 +173,17 @@ opencode mcp add pipeline --global \
   --header 'Authorization=Bearer {env:PAB_MCP_TOKEN}'
 ```
 
-**Secrets belong in the environment, not in the committed file.** The
-committed `opencode.json` / `docker-compose.override.yml` currently carry a
+**Where the secret may and may not live.** The injected bearer appears in NO
+pap artifact — source, git, the store, the dashboard, or any config file on
+any disk (the runtime registry is memory-only) — and crosses the wire only on
+the authenticated backend→OpenCode API call that already carries the OpenCode
+server password (Basic auth), landing only in the OpenCode server's process
+memory. The committed `opencode.json` / `docker-compose.override.yml` carry a
 literal token and a LAN address for homelab convenience — treat that as
-provisioning debt, not the pattern. The safe pattern is the `{env:…}`
-placeholder above; rotating a live secret is an ops task, not a doc edit.
+provisioning debt, not the pattern; for config-file entries the safe pattern
+is the `{env:…}` placeholder above. Rotating a live secret is an ops task,
+not a doc edit — and rotation converges automatically (every provisioning
+re-asserts the current token).
 
 Failure modes:
 
@@ -179,9 +194,9 @@ Failure modes:
   replaces the old silent 2h `AgentSignalTimeout` for a missing
   registration. Injection fails but the entry is ALREADY registered (drift,
   reinstall): logged, the run proceeds.
-- **`PAB_MCP_URL` unset on the backend**: the pipeline entry is skipped with
-  a clear log (the codegraph entry still injects) — agent stages cannot
-  report until it is set.
+- **`PAB_MCP_URL` or `MCP_AUTH_TOKEN` unset on the backend**: the pipeline
+  entry is skipped with a clear log (the codegraph entry still injects) —
+  agent stages cannot report until both are set.
 - **An interactive OpenCode session the pipeline never provisioned** (no
   injection ran for it): its agents cannot call the tools — a stage waits to
   its timeout and escalates with a message pointing at `opencode mcp list`.
@@ -465,10 +480,15 @@ run:
 Stand up the minimal server for them: `uv run aegra dev` (§4), then
 `uv run pytest tests/test_resume.py`.
 
-**`tests/live/`** — the full live suite (~48 modules): the real stack over
+**`tests/live/`** — the full live suite (~49 modules): the real stack over
 real HTTP, with the OpenCode server itself faked by
 `tests/live/mock_opencode_server.py` (the unit suite's `MockOpenCode` handler
-wrapped in real HTTP), plus Playwright-driven dashboard modules. The gate:
+wrapped in real HTTP), plus Playwright-driven dashboard modules. ONE module
+is the exception: `test_runtime_mcp_injection_live.py` boots the locally
+installed `opencode serve` binary and a real pipeline MCP app over its own
+ephemeral state (needs only the local OpenCode + codegraph binaries — it
+proves the runtime MCP injection end-to-end: connected statuses, the
+replacement converging, no duplicate entries). The gate:
 `PAB_LIVE=1` + both endpoints healthy (`PAB_LIVE_STACK_URL` default
 `http://127.0.0.1:2097`, `PAB_LIVE_MOCK_URL` default `http://127.0.0.1:4100`);
 without it every test here SKIPS. The dashboard modules do NOT skip when the
@@ -568,12 +588,14 @@ One-time ops **per server machine**:
   from other machines, the OpenCode server must listen beyond loopback
   (`opencode serve --hostname 0.0.0.0`) with its port allowed through the
   firewall.
-- **Pipeline MCP token + URL**: what remains manual for the reporting bus (§2)
-  — `PAB_MCP_TOKEN` in each agent-hosting OpenCode server's environment (the
-  injected entry's `{env:…}` placeholder resolves from it) and `PAB_MCP_URL`
-  in the backend `.env` (§9). The registration itself is automatic (injected
-  at every issue's provisioning; required on the dev + testing roles — the
-  production role runs shell-only sessions).
+- **Pipeline MCP URL + token**: what remains manual for the reporting bus (§2)
+  — `PAB_MCP_URL` in the backend `.env` (§9), and the stack's
+  `MCP_AUTH_TOKEN` (already required — the MCP service won't boot without it;
+  the injector resolves the pipeline entry's bearer from it). `PAB_MCP_TOKEN`
+  in each OpenCode server's environment is needed only for the MANUAL
+  registration fallback (config-file entries — §2). The registration itself
+  is automatic (injected at every issue's provisioning; required on the dev +
+  testing roles — the production role runs shell-only sessions).
 - **CodeGraph binary**: recommended on the machines hosting the dev/testing
   OpenCode servers — the injected local entry spawns `codegraph serve --mcp`
   (missing binary → the entry shows `failed`, agents degrade to grep,
@@ -719,9 +741,9 @@ Environment variables (the full reference is
 | `AEGRA_URL` | dashboard, queue worker, MCP server | where the proxy / the dispatcher / the store client sends API calls |
 | `QUEUE_POLL_INTERVAL` | queue worker | seconds between dispatch ticks (default 5) |
 | `QUEUE_USER_ID` | queue worker | the store user whose queue the worker serves (default `anonymous` — Aegra's no-auth mode) |
-| `MCP_AUTH_TOKEN` | MCP server | the shared bearer token — must match `PAB_MCP_TOKEN` on the OpenCode servers (default `change-me`; SET IT) |
+| `MCP_AUTH_TOKEN` | MCP server, server (backend) | the shared bearer token — the MCP service requires it (default `change-me`; SET IT); the runtime injection resolves the pipeline entry's bearer from it too; must match `PAB_MCP_TOKEN` on the OpenCode servers for the MANUAL registration path (§2) |
 | `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
-| `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP config at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path); the `PAB_MCP_TOKEN` pairing on the OpenCode servers is manual (§2). Unset → the pipeline entry is skipped (agents cannot report) |
+| `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP registry at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path). Unset → the pipeline entry is skipped (agents cannot report); the entry's bearer comes from `MCP_AUTH_TOKEN` in the same `.env` |
 | `LANGGRAPH_URL` | CLI / tests | server URL for integration tests (default `http://localhost:2026`) |
 | `PAB_OPENCODE_URL` | tests | an OpenCode server the store's `pipeline/servers` must point at (pipeline-dependent integration tests) |
 

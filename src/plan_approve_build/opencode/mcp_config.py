@@ -17,16 +17,42 @@ verification probe).
 
 **The injected set is fixed** (no env knob): ``pipeline`` (the reporting bus,
 remote) + ``codegraph`` (code intelligence, local). Replace semantics — the
-PUT runs on EVERY call, so drift, reinstalls, and restarts self-heal at the
-next node with zero operator action (~2 PUTs per agent node, milliseconds
-against stages that wait up to 2h).
+PUT runs on EVERY call, so drift, reinstalls, restarts, and token rotation
+self-heal at the next node with zero operator action (~2 PUTs per agent node,
+milliseconds against stages that wait up to 2h).
 
-**Secrets never touch pap**: the pipeline entry's Authorization header
-carries the ``{env:PAB_MCP_TOKEN}`` placeholder — OpenCode resolves it
-host-side from the OpenCode server's OWN environment (the manual op: set
-``PAB_MCP_TOKEN`` there to the stack's ``MCP_AUTH_TOKEN``; docs/setup.md §2).
+**The bearer token (verified constraint, opencode v2.6.x)**: the pipeline
+entry's ``Authorization`` header carries the stack's bearer, resolved by the
+CALLER from its own environment (``MCP_AUTH_TOKEN`` — the same secret the
+pipeline MCP server gates on and the backend process already carries via
+``.env``). The runtime registry does NOT resolve host-side ``{env:…}``
+placeholders: against a real ``opencode serve`` v2.6.7, every placeholder
+syntax (``{env:VAR}``, ``${env:VAR}``, ``${VAR}``, ``$env:VAR``) rides
+through raw and the entry lands at ``needs_auth`` (HTTP 401 from the MCP
+host), while a literal header connects; the config-patch route
+(``experimental.config.update``) does not accept ``mcp`` fields at all
+(``Config.Patch`` whitelists ``shell``/``agents``/``experimental.mcp_apps``).
+Placeholder interpolation is a CONFIG-FILE feature (``ConfigVariable.substitute``
+runs on config text at load) — the runtime path bypasses it. So the runtime
+injector carries the literal, with a deliberately narrow exposure:
+
+- the token appears in NO pap artifact — source, git, the store, the
+  dashboard, or any config file on any disk: the runtime registry is
+  MEMORY-ONLY (verified: PUT leaves no config file behind; entries live
+  "until restart", and a restart rotates the serve password anyway — the
+  next issue re-injects with the current token, which also makes rotation
+  self-healing);
+- it crosses the wire only on the backend→OpenCode API call — the SAME
+  authenticated channel that already carries the OpenCode server password
+  (Basic auth) — and lands only in the OpenCode server's process memory;
+- the documented manual pattern (config-file entry + ``PAB_MCP_TOKEN`` in
+  the OpenCode server's environment, ``{env:…}`` placeholder) remains for
+  hand registration and interactive sessions (docs/setup.md §2).
+
 The URL (``PAB_MCP_URL``, the backend's env) is operator-set and validated
-http(s).
+http(s). Both values come from the caller's environment: unset URL OR unset
+token → the pipeline entry is SKIPPED with a clear log (codegraph still
+injects); the docs make both mandatory for the reporting guarantee.
 
 **Failure contract** (enforced by :func:`ensure_mcp_servers`):
 
@@ -42,9 +68,6 @@ http(s).
   proceed without the tools; agents fall back to grep) — consistent with the
   repo's own ``opencode.json``, which ships the codegraph entry enabled
   unconditionally.
-- ``PAB_MCP_URL`` unset -> the pipeline entry is SKIPPED with a clear log
-  (codegraph still injects); the docs make setting it mandatory for the
-  reporting guarantee.
 """
 
 from __future__ import annotations
@@ -61,26 +84,23 @@ log = logging.getLogger("plan_approve_build.opencode.mcp_config")
 PIPELINE_SERVER = "pipeline"
 CODEGRAPH_SERVER = "codegraph"
 
-# The pipeline entry's Authorization header: the placeholder, NEVER the token
-# (the secret is resolved host-side by OpenCode from the OpenCode server's
-# environment — PAB_MCP_TOKEN there must equal MCP_AUTH_TOKEN on the stack).
-_TOKEN_PLACEHOLDER = "Bearer {env:PAB_MCP_TOKEN}"
-
 _URL_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
 
-def pipeline_config(url: str) -> dict:
+def pipeline_config(url: str, token: str) -> dict:
     """The ``pipeline`` MCP entry (remote) — mirrors the repo's committed
-    ``opencode.json`` entry, with the ``{env:…}`` placeholder instead of a
-    literal token. No ``codemode`` key: the server default, exactly like the
-    committed entry (the prompts/AGENTS.md address the tools by their
-    ``pipeline_<tool>`` names — mirroring the committed config preserves
-    today's behavior)."""
+    ``opencode.json`` shape; the ONLY difference is the credential: the
+    bearer is the literal value the caller resolved from its environment
+    (``MCP_AUTH_TOKEN``), because the runtime registry does not interpolate
+    ``{env:…}`` placeholders (see the module docstring). No ``codemode``
+    key: the server default, exactly like the committed entry (the
+    prompts/AGENTS.md address the tools by their ``pipeline_<tool>`` names —
+    mirroring the committed config preserves today's behavior)."""
     return {
         "type": "remote",
         "url": url,
         "oauth": False,
-        "headers": {"Authorization": _TOKEN_PLACEHOLDER},
+        "headers": {"Authorization": f"Bearer {token}"},
     }
 
 
@@ -131,26 +151,44 @@ def _pipeline_registered(client: Any) -> bool:
     return PIPELINE_SERVER in _server_names(client.list_mcp_servers())
 
 
-def ensure_mcp_servers(client: Any, *, url: str | None) -> str:
+def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None = None) -> str:
     """Inject the agent toolchain (``pipeline`` + ``codegraph``) into one
     OpenCode server — called at the TOP of every ``ensure_worktree`` (before
     the already-set-up early returns, deliberately: mid-issue restarts,
     config drift, and reinstalls heal at the next node — a resumed agent
     re-gets its tools with zero operator action).
 
-    ``url`` is ``PAB_MCP_URL`` — the address the OpenCode servers use to reach
-    the pipeline MCP host (operator-set, validated http(s); unset -> the
-    pipeline entry is skipped with a clear log). PUT-per-call = replace
-    semantics: the current env URL is re-asserted every issue, so a changed
-    PAB_MCP_URL converges at the next run.
+    ``url`` is ``PAB_MCP_URL`` and ``token`` is ``MCP_AUTH_TOKEN`` — both the
+    backend's environment: the URL is the address the OpenCode servers use
+    to reach the pipeline MCP host (operator-set, validated http(s)), the
+    token the bearer the runtime entry carries (the runtime registry cannot
+    resolve host-side placeholders — module docstring). EITHER unset → the
+    pipeline entry is skipped with a clear log (codegraph still injects);
+    the docs make both mandatory for the reporting guarantee. PUT-per-call =
+    replace semantics: the current env values are re-asserted every issue,
+    so a changed URL or a rotated token converges at the next run.
 
     Returns a short outcome string for the provisioning log (the failure
     contract above decides what raises and what only warns).
     """
     url = (url or "").strip()
+    token = (token or "").strip()
     outcomes: list[str] = []
 
-    if url:
+    missing = [
+        name
+        for name, value in (("PAB_MCP_URL", url), ("MCP_AUTH_TOKEN", token))
+        if not value
+    ]
+    if missing:
+        log.warning(
+            "skipping the pipeline MCP injection — %s unset in the backend "
+            "environment (agent stages cannot report without it; the "
+            "codegraph entry still injects)",
+            " + ".join(missing),
+        )
+        outcomes.append(f"{PIPELINE_SERVER} skipped ({' + '.join(missing)} unset)")
+    else:
         if not _URL_SCHEME_RE.match(url):
             raise RuntimeError(
                 f"PAB_MCP_URL must be an http(s) URL — the address the "
@@ -158,7 +196,7 @@ def ensure_mcp_servers(client: Any, *, url: str | None) -> str:
                 f"(e.g. http://<stack-host>:2027/mcp) — got: {url!r}"
             )
         try:
-            client.add_mcp_server(PIPELINE_SERVER, pipeline_config(url))
+            client.add_mcp_server(PIPELINE_SERVER, pipeline_config(url, token))
             outcomes.append(PIPELINE_SERVER)
         except Exception as exc:  # noqa: BLE001 — the contract decides below
             try:
@@ -187,13 +225,6 @@ def ensure_mcp_servers(client: Any, *, url: str | None) -> str:
                 exc,
             )
             outcomes.append(f"{PIPELINE_SERVER} (pre-existing)")
-    else:
-        log.info(
-            "PAB_MCP_URL is unset — skipping the pipeline MCP injection "
-            "(agent stages cannot report without it; the codegraph entry "
-            "still injects)"
-        )
-        outcomes.append(f"{PIPELINE_SERVER} skipped (PAB_MCP_URL unset)")
 
     try:
         client.add_mcp_server(CODEGRAPH_SERVER, codegraph_config())

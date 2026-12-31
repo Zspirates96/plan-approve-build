@@ -10,6 +10,7 @@ skips the deploy), hard-failure escalation, and session/worktree reuse.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -5205,10 +5206,13 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
     """Every provisioning call PUTs the pipeline + codegraph MCP entries on
     THE ROLE's server (the request log's host proves which) with the
     repo-mirrored shapes — the pipeline entry carries PAB_MCP_URL + the
-    ``{env:PAB_MCP_TOKEN}`` placeholder (no literal token), the codegraph
-    entry keeps ``codemode: false`` — and the fresh worktree gets its
-    CodeGraph init (cwd = the worktree) before any agent session starts."""
+    bearer resolved from the backend's OWN MCP_AUTH_TOKEN env (the runtime
+    registry cannot interpolate host-side placeholders, mcp_config.py), the
+    codegraph entry keeps ``codemode: false`` — and the fresh worktree gets
+    its CodeGraph init (cwd = the worktree) before any agent session
+    starts."""
     monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
     updates = ensure_worktree(
         {"repo": "demo", "base_branch": "main", "target_branch": "main"},
@@ -5228,8 +5232,9 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
     assert bodies["pipeline"]["oauth"] is False
     assert (
         bodies["pipeline"]["headers"]["Authorization"]
-        == "Bearer {env:PAB_MCP_TOKEN}"
+        == "Bearer test-stack-token"
     )
+    assert "{env:" not in json.dumps(bodies["pipeline"])
     assert bodies["codegraph"]["codemode"] is False
     # The CodeGraph init ran in the fresh worktree (the worktree API path).
     inits = _init_commands(mock)
@@ -5245,6 +5250,7 @@ def test_ensure_worktree_injects_on_the_test_server_and_skips_pipeline_without_u
     codegraph entry still injects — no crash, the worktree still gets
     indexed."""
     monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
     updates = ensure_worktree(
         _toolchain_state(),
@@ -5270,6 +5276,7 @@ def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch)
     slow path's CodeGraph init does NOT run there (the worktree exists and
     is already indexed). The returned updates stay empty."""
     monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
     updates = ensure_worktree(
         _toolchain_state(worktree="/wt/9"),
@@ -5283,6 +5290,27 @@ def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch)
     assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
     assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
     assert _init_commands(mock) == []
+
+
+def test_ensure_worktree_skips_pipeline_without_the_token(monkeypatch):
+    """MCP_AUTH_TOKEN unset (URL set): the skip ladder — the runtime entry
+    cannot carry the reporting bus without its bearer (the registry cannot
+    resolve a host-side placeholder), so the pipeline entry is skipped with
+    a clear log while the codegraph entry still injects."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    monkeypatch.delenv("MCP_AUTH_TOKEN", raising=False)
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        _toolchain_state(),
+        services,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["test_worktree"]
+    assert [p["name"] for p in mock.mcp_puts] == ["codegraph"]
+    assert "PUT mock-test/api/experimental/mcp/pipeline" not in mock.requests
 
 
 def test_codegraph_init_failure_never_breaks_provisioning(monkeypatch):

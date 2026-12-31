@@ -34,10 +34,11 @@ created once (by the first dev stage to run) and reused.
 Provisioning owns the agent TOOLCHAIN too: :func:`ensure_worktree` injects
 the ``pipeline`` + ``codegraph`` MCP entries into the server it provisions on
 (:mod:`plan_approve_build.opencode.mcp_config` — a missing reporting bus
-fails the node there loudly instead of burning its signal timeout) and
-indexes the fresh worktree with CodeGraph (best effort). Only the dev + test
-roles are injected — the production/deploy role runs shell-only sessions
-(``run_stage_shell``: no agent, nothing to report).
+fails the node there loudly instead of burning its signal timeout; the
+pipeline entry's bearer is resolved from the backend's ``MCP_AUTH_TOKEN``)
+and indexes the fresh worktree with CodeGraph (best effort). Only the dev +
+test roles are injected — the production/deploy role runs shell-only
+sessions (``run_stage_shell``: no agent, nothing to report).
 
 Hard failures are caught by :func:`work_node` and converted into escalation
 state (``stage_error`` + escalation context, tagged with an ``error_class``:
@@ -1748,12 +1749,17 @@ def ensure_worktree(
     # EVERY call — replace semantics — and BEFORE the already-set-up early
     # returns on purpose: mid-issue restarts, config drift, and reinstalls
     # heal at the next node (a resumed agent re-gets its tools with zero
-    # operator action). The failure contract lives in ensure_mcp_servers.
+    # operator action). The failure contract lives in ensure_mcp_servers;
+    # the pipeline entry's bearer is resolved here from the backend's OWN
+    # environment (MCP_AUTH_TOKEN — the runtime registry cannot interpolate
+    # host-side {env:…} placeholders, opencode/mcp_config.py).
     log.info(
         "agent toolchain (%s): %s",
         role,
         ensure_mcp_servers(
-            services.client_for(role), url=os.environ.get("PAB_MCP_URL")
+            services.client_for(role),
+            url=os.environ.get("PAB_MCP_URL"),
+            token=os.environ.get("MCP_AUTH_TOKEN"),
         ),
     )
     dev = role == "dev"
