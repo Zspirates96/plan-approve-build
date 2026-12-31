@@ -16,7 +16,13 @@ side ever calls the other directly:
   the same session is refused (NOT RECORDED) instead of silently overwriting
   the signal the waiting node has already taken. The node's per-run
   re-registration (``_register_stage_session``) rewrites the entry fresh,
-  clearing the guard for the next round.
+  clearing the guard for the next round. A REPLACED session's entry (the
+  channel-outage restart — ``run_stage_agent``'s recycle loop) is deleted
+  best-effort the moment its session dies (``_unregister_stage_session`` —
+  a store blip never breaks the replacement); otherwise entries persist for
+  the store's lifetime (nothing sweeps the flat namespace — harmless:
+  OpenCode stamps the session ids, so no live caller can present a deleted
+  session's id).
 - **Signals** (``pipeline/mcp/signals/<thread_id>``, user-scoped): one item
   per stage key, written by the MCP server when the agent calls its submit
   (or error) tool and polled by the node that runs the stage. A signal IS the

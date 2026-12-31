@@ -568,6 +568,28 @@ def _register_stage_session(
         pass
 
 
+def _unregister_stage_session(services: Any, session_id: str) -> None:
+    """Delete a REPLACED session's registry entry (the store item keyed by
+    its session id) — hygiene: the replaced session's reporting path is dead,
+    so its entry dies with it (nothing else in the pipeline sweeps the
+    registry — the flat namespace is deliberate, and a stray entry is
+    harmless: OpenCode stamps the session ids, so no live caller can present
+    a deleted session's id). Best effort by contract, like the registration:
+    a store blip leaves the orphan behind and the replacement proceeds
+    regardless; a store without ``delete`` simply skips (there is no
+    registry tombstone — a missing entry IS the unregistered verdict)."""
+    store = getattr(services, "store", None)
+    ns = getattr(services, "mcp_registry_ns", None)
+    if store is None or ns is None:
+        return
+    try:
+        delete = getattr(store, "delete", None)
+        if callable(delete):
+            delete(tuple(ns), str(session_id))
+    except Exception:  # noqa: BLE001 — hygiene only; the replacement decides
+        pass
+
+
 def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
     """Remove any STALE signal for the stage key before a fresh send — a
     signal from a previous run (same session, adopted on a retry) must never
@@ -3036,6 +3058,10 @@ def run_stage_agent(
                 stats["restarts"],
             )
             _discard_session(client, session_id)
+            # The replaced session's registry entry dies with it (hygiene —
+            # nothing else sweeps the registry; best effort, the replacement
+            # proceeds regardless).
+            _unregister_stage_session(services, session_id)
             # The replacement is GATED: re-assert the toolchain (injection +
             # readiness gate) so the fresh session is only created against a
             # verified-CONNECTED bus. A bus that stays down fails the node

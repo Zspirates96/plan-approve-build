@@ -5894,7 +5894,8 @@ def test_channel_monitor_nudges_an_idle_agent_on_a_healthy_bus():
 def test_channel_monitor_replaces_a_session_whose_bus_died():
     """Idle + no report + pipeline NOT connected -> the report calls cannot
     land (the catalog never refreshes): the session is REPLACED — the old one
-    interrupted + deleted, a fresh one created against a re-asserted (now
+    interrupted + deleted, its REGISTRY ENTRY SWEPT (hygiene: nothing else
+    deletes registry items), a fresh one created against a re-asserted (now
     connected) bus, taking the FULL brief under the recycle note — and the
     wait continues on the SAME deadline."""
     from plan_approve_build.nodes.agents import run_stage_agent
@@ -5925,6 +5926,56 @@ def test_channel_monitor_replaces_a_session_whose_bus_died():
     # session's work) interrupts the NEW one at the end.
     assert mock.interrupts[0] != new_sid
     assert mock.interrupts[-1] == new_sid
+    # The OLD session's registry entry was swept: the delete removed it and
+    # the fresh entry carries the NEW session id (the orphan never lingers).
+    reg_ns = tuple(services.mcp_registry_ns)
+    old_sid = mock.interrupts[0]
+    assert (reg_ns, old_sid) in services.store.deleted
+    assert services.store.get(reg_ns, old_sid) is None
+    fresh = services.store.get(reg_ns, new_sid)
+    assert fresh is not None and fresh.value["session"] == new_sid
+
+
+def test_registry_sweep_blip_never_breaks_the_replacement():
+    """The registry sweep is HYGIENE: a store blip on the delete leaves the
+    orphan behind (harmless — OpenCode stamps session ids, so no live caller
+    can present a deleted session's id) and the replacement proceeds
+    regardless — the same best-effort contract as the registration itself."""
+
+    class _FlakyRegistryStore:
+        """Delegates every store call; the REGISTRY-namespace delete BLIPS."""
+
+        def __init__(self, inner, registry_ns):
+            self._inner = inner
+            self._registry_ns = tuple(registry_ns)
+            self.registry_deletes = 0
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def delete(self, namespace, key):
+            if tuple(namespace) == self._registry_ns:
+                self.registry_deletes += 1
+                raise RuntimeError("store blip")
+            return self._inner.delete(namespace, key)
+
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    mock.silent_prompts_remaining = 1  # the first prompt does NOT report
+    mock.mcp_status_callable = lambda: "failed" if mock.mcp_reads == 2 else None
+    services.store = _FlakyRegistryStore(services.store, services.mcp_registry_ns)
+
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-sweep-blip",
+    )
+    new_sid = updates["sessions"]["implement"]
+    # The sweep was attempted against the registry namespace exactly once
+    # (the single replacement) — and bliped — while the replacement itself
+    # completed regardless.
+    assert services.store.registry_deletes == 1
+    assert new_sid in mock.sessions
 
 
 def test_channel_monitor_active_session_is_left_alone():
