@@ -54,7 +54,7 @@ services:
       - "${MCP_PORT:-2027}:${MCP_PORT:-2027}"
     environment:
       - AEGRA_URL=http://plan_approve_build:2026
-      - MCP_AUTH_TOKEN=pab96
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-change-me}
       - MCP_PORT=${MCP_PORT:-2027}
       # The event bus's wake-up layer (Redis pub/sub): the server pokes the
       # thread's channel after every store-marker write; the waiting nodes
