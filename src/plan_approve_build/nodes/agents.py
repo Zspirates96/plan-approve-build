@@ -31,6 +31,14 @@ issue's start ref
 provisioning by :func:`normalize_branch_selections`, so ALWAYS non-empty),
 created once (by the first dev stage to run) and reused.
 
+Provisioning owns the agent TOOLCHAIN too: :func:`ensure_worktree` injects
+the ``pipeline`` + ``codegraph`` MCP entries into the server it provisions on
+(:mod:`plan_approve_build.opencode.mcp_config` — a missing reporting bus
+fails the node there loudly instead of burning its signal timeout) and
+indexes the fresh worktree with CodeGraph (best effort). Only the dev + test
+roles are injected — the production/deploy role runs shell-only sessions
+(``run_stage_shell``: no agent, nothing to report).
+
 Hard failures are caught by :func:`work_node` and converted into escalation
 state (``stage_error`` + escalation context, tagged with an ``error_class``:
 opencode / github / other) so a crashed agent surfaces at the escalation
@@ -52,6 +60,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -82,6 +91,7 @@ from plan_approve_build.opencode.client import (
     parse_model_ref,
 )
 from plan_approve_build.opencode.github import GitHubApiError
+from plan_approve_build.opencode.mcp_config import ensure_mcp_servers
 from plan_approve_build.state import PipelineState
 
 log = logging.getLogger("plan_approve_build.nodes.agents")
@@ -1640,6 +1650,50 @@ def _find_worktree_by_name(client: Any, project_id: str, repo_dir: str, name: st
     return None
 
 
+# The CodeGraph init cap: a fresh index build over a large repo can take
+# minutes; 300s bounds it (run_shell_command kills the shell on timeout —
+# no orphans).
+CODEGRAPH_INIT_TIMEOUT_SECS = 300.0
+
+
+def _init_codegraph(client: Any, directory: str) -> None:
+    """Index a freshly provisioned worktree with CodeGraph — best effort,
+    NEVER fatal.
+
+    ``codegraph init`` is the per-directory first-time init (docs/setup.md
+    §3). The SYSTEM initializes at provisioning; the agents never do: both
+    MCP surfaces are query-only by design, and the plan tier's permissions
+    deny a catch-all shell — an agent could not run it where it would be
+    needed. A server without the ``codegraph`` binary must not break an
+    issue (the Playwright posture, docs/setup.md §7): the init attempt IS
+    the binary-presence check — non-zero exit, timeout, or any exception
+    logs a warning and moves on (agents degrade to grep; ``codegraph
+    status`` self-diagnoses where the tier allows).
+    """
+    try:
+        code, out = client.run_shell_command(
+            "codegraph init", cwd=directory, timeout=CODEGRAPH_INIT_TIMEOUT_SECS
+        )
+    except Exception as exc:  # noqa: BLE001 - best effort by contract
+        log.warning(
+            "codegraph init failed in %s (%s) — the worktree stays "
+            "unindexed (agents degrade to grep): %s",
+            directory,
+            type(exc).__name__,
+            exc,
+        )
+        return
+    if code != 0:
+        log.warning(
+            "codegraph init exited %d in %s — the worktree stays unindexed "
+            "(agents degrade to grep; is codegraph installed on the server?): "
+            "%s",
+            code,
+            directory,
+            tail(out, 200),
+        )
+
+
 def ensure_worktree(
     state: PipelineState,
     services: Any,
@@ -1649,12 +1703,19 @@ def ensure_worktree(
     title: str,
     issue: str,
 ) -> dict:
-    """The issue's branch + worktree on a server role (idempotent) — PROVISIONING
-    only: clone, branch, worktree, PUBLISHING the branch, and NORMALIZING the
-    branch selections (:func:`normalize_branch_selections` — an empty
+    """The issue's branch + worktree on a server role (idempotent) —
+    PROVISIONING: clone, branch, worktree, PUBLISHING the branch, NORMALIZING
+    the branch selections (:func:`normalize_branch_selections` — an empty
     base/target gets the detected default, main/master; the fields are ALWAYS
-    non-empty downstream). Every other git action (fetch/sync/push/merge)
-    belongs to the stage agents.
+    non-empty downstream), and ensuring the server's AGENT TOOLCHAIN (the
+    ``pipeline`` + ``codegraph`` MCP entries, :func:`
+    plan_approve_build.opencode.mcp_config.ensure_mcp_servers` — injected at
+    EVERY call, before the early returns below, so drift/reinstalls/restarts
+    heal at the next node; a failed injection with the reporting bus absent
+    fails the node loudly here instead of burning its signal timeout). The
+    slow path (actual provisioning) also indexes the worktree with CodeGraph
+    (:func:`_init_codegraph` — best effort, never fatal). Every other git
+    action (fetch/sync/push/merge) belongs to the stage agents.
 
     - ``dev``: branch ``issue/<slug>-<number>`` (``issue_branch_name`` — the
       issue number makes it unique, so start never collides) cut from the
@@ -1681,14 +1742,26 @@ def ensure_worktree(
     normalization persists them). A missing repo/workspace/registration is an
     actionable error, never a silent wrong-directory run.
     """
+    if services is None:
+        raise RuntimeError("OpenCode services not configured — cannot set up the issue worktree")
+    # The agent toolchain: inject the MCP entries (pipeline + codegraph) on
+    # EVERY call — replace semantics — and BEFORE the already-set-up early
+    # returns on purpose: mid-issue restarts, config drift, and reinstalls
+    # heal at the next node (a resumed agent re-gets its tools with zero
+    # operator action). The failure contract lives in ensure_mcp_servers.
+    log.info(
+        "agent toolchain (%s): %s",
+        role,
+        ensure_mcp_servers(
+            services.client_for(role), url=os.environ.get("PAB_MCP_URL")
+        ),
+    )
     dev = role == "dev"
     selected = bool(state.get("base_branch")) and bool(state.get("target_branch"))
     if dev and state.get("branch") and state.get("worktree") and selected:
         return {}
     if not dev and state.get("branch") and state.get("test_worktree") and selected:
         return {}
-    if services is None:
-        raise RuntimeError("OpenCode services not configured — cannot set up the issue worktree")
     directory = ensure_checkout(services, role, state)
     client = services.client_for(role)
     # The ONE auto-pick point for the branch selections: empty base/target ->
@@ -1802,6 +1875,11 @@ def ensure_worktree(
                 _workspace_of(services, role),
                 start_point=detect_base_branch(client, directory),
             )
+    # CodeGraph: index the provisioned worktree BEFORE any agent session
+    # starts — the slow path only (the early returns above skip it: the
+    # worktree already exists and is already indexed). Best effort, never
+    # fatal: the system initializes, the agents never do.
+    _init_codegraph(client, worktree)
     return {
         "branch": branch,
         ("worktree" if dev else "test_worktree"): worktree,

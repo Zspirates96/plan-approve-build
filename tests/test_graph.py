@@ -10,6 +10,8 @@ skips the deploy), hard-failure escalation, and session/worktree reuse.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -18,10 +20,13 @@ from mock_opencode import FakeStore as _FakeStore
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
 from plan_approve_build.nodes.agents import (
+    CODEGRAPH_INIT_TIMEOUT_SECS,
+    _init_codegraph,
     ensure_worktree,
     issue_branch_candidates,
     issue_branch_name,
 )
+from plan_approve_build.opencode.client import OpenCodeTimeout
 from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
@@ -5171,6 +5176,190 @@ def test_test_role_reuses_the_worktree_by_flat_directory_name():
     )
     assert updates2["test_worktree"] == shell_dir
     assert mock2.worktree_names == []
+
+
+# --------------------------------------------------------------------------
+# Worktree toolchain: MCP injection + CodeGraph init (issue pab-pipeline-mcp-2)
+# --------------------------------------------------------------------------
+
+
+def _toolchain_state(**extra) -> dict:
+    """The state shape the toolchain pins provision with (the test role's:
+    the branch exists, the selections are set, no worktree yet)."""
+    state = {
+        "repo": "demo",
+        "branch": "issue/add-rate-limiting-31",
+        "base_branch": "main",
+        "target_branch": "main",
+    }
+    state.update(extra)
+    return state
+
+
+def _init_commands(mock) -> list[dict]:
+    """The recorded ``codegraph init`` shell runs (command + cwd)."""
+    return [s for s in mock.shells.values() if s.get("command") == "codegraph init"]
+
+
+def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
+    """Every provisioning call PUTs the pipeline + codegraph MCP entries on
+    THE ROLE's server (the request log's host proves which) with the
+    repo-mirrored shapes — the pipeline entry carries PAB_MCP_URL + the
+    ``{env:PAB_MCP_TOKEN}`` placeholder (no literal token), the codegraph
+    entry keeps ``codemode: false`` — and the fresh worktree gets its
+    CodeGraph init (cwd = the worktree) before any agent session starts."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        {"repo": "demo", "base_branch": "main", "target_branch": "main"},
+        services,
+        role="dev",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["branch"] == "issue/add-rate-limiting-31"
+    assert updates["worktree"] == "/wt/0"
+    # The injection landed on the DEV server, both entries.
+    assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
+    assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
+    bodies = {p["name"]: p["config"] for p in mock.mcp_puts}
+    assert bodies["pipeline"]["url"] == "http://pab-host:2027/mcp"
+    assert bodies["pipeline"]["oauth"] is False
+    assert (
+        bodies["pipeline"]["headers"]["Authorization"]
+        == "Bearer {env:PAB_MCP_TOKEN}"
+    )
+    assert bodies["codegraph"]["codemode"] is False
+    # The CodeGraph init ran in the fresh worktree (the worktree API path).
+    inits = _init_commands(mock)
+    assert len(inits) == 1
+    assert inits[0]["cwd"] == "/wt/0"
+
+
+def test_ensure_worktree_injects_on_the_test_server_and_skips_pipeline_without_url(
+    monkeypatch,
+):
+    """The test role gets its OWN server's injection (the mock-test host),
+    and with PAB_MCP_URL unset the pipeline entry is skipped while the
+    codegraph entry still injects — no crash, the worktree still gets
+    indexed."""
+    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        _toolchain_state(),
+        services,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["test_worktree"]
+    assert [p["name"] for p in mock.mcp_puts] == ["codegraph"]
+    assert "PUT mock-test/api/experimental/mcp/codegraph" in mock.requests
+    assert "PUT mock-test/api/experimental/mcp/pipeline" not in mock.requests
+    inits = _init_commands(mock)
+    assert len(inits) == 1
+    assert inits[0]["cwd"] == updates["test_worktree"]
+
+
+def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch):
+    """The injection runs BEFORE the already-set-up early returns (mid-issue
+    restarts, config drift, and reinstalls heal at the next node — a
+    resumed agent re-gets its tools with zero operator action), while the
+    slow path's CodeGraph init does NOT run there (the worktree exists and
+    is already indexed). The returned updates stay empty."""
+    monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
+    services, mock, gh = mock_services()
+    updates = ensure_worktree(
+        _toolchain_state(worktree="/wt/9"),
+        services,
+        role="dev",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates == {}
+    assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
+    assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
+    assert _init_commands(mock) == []
+
+
+def test_codegraph_init_failure_never_breaks_provisioning(monkeypatch):
+    """A non-zero ``codegraph init`` (missing binary, broken index) is a
+    warning, never a stage failure — the Playwright posture: provisioning
+    succeeds, the agents degrade to grep."""
+    monkeypatch.delenv("PAB_MCP_URL", raising=False)
+    services, mock, gh = mock_services()
+
+    def handler(command, cwd):
+        if command == "codegraph init":
+            return 127, "codegraph: command not found"
+        return None  # every other command: the default simulator
+
+    mock.shell_handler = handler
+    updates = ensure_worktree(
+        {"repo": "demo", "base_branch": "main", "target_branch": "main"},
+        services,
+        role="dev",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["worktree"] == "/wt/0"  # provisioning succeeded anyway
+    assert len(_init_commands(mock)) == 1
+
+
+def test_init_codegraph_command_shape_and_swallows_every_failure(caplog):
+    """``_init_codegraph``: the exact command (``codegraph init``) + the
+    worktree cwd + the 300s bound; non-zero exit, timeout, and ANY
+    exception are warning logs — never raises (the init attempt IS the
+    binary-presence check)."""
+
+    class _Scripted:
+        def __init__(self, result=None, exc=None):
+            self.result = result
+            self.exc = exc
+            self.calls: list[tuple] = []
+
+        def run_shell_command(self, command, *, cwd=None, timeout=None):
+            self.calls.append((command, cwd, timeout))
+            if self.exc is not None:
+                raise self.exc
+            return self.result
+
+    # The happy shape: the command, the directory, the bound.
+    client = _Scripted(result=(0, "indexed"))
+    _init_codegraph(client, "/wt/1")
+    assert client.calls == [
+        ("codegraph init", "/wt/1", CODEGRAPH_INIT_TIMEOUT_SECS)
+    ]
+    assert CODEGRAPH_INIT_TIMEOUT_SECS == 300.0
+
+    # Non-zero exit + timeout + a generic spawn failure: warnings only.
+    with caplog.at_level(logging.WARNING, logger="plan_approve_build.nodes.agents"):
+        _init_codegraph(_Scripted(result=(1, "not found")), "/wt/1")
+        _init_codegraph(_Scripted(exc=OpenCodeTimeout("timed out")), "/wt/1")
+        _init_codegraph(_Scripted(exc=RuntimeError("spawn failed")), "/wt/1")
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 3
+    assert all("unindexed" in w for w in warnings)
+
+
+def test_ensure_worktree_without_services_raises_even_when_set_up():
+    """The services guard sits at the TOP of ensure_worktree (before the
+    early returns): without the OpenCode services a run can neither
+    provision nor re-assert the toolchain — it fails loudly in EVERY
+    shape, set-up or not."""
+    with pytest.raises(RuntimeError, match="OpenCode services not configured"):
+        ensure_worktree(
+            _toolchain_state(worktree="/wt/9"),
+            None,
+            role="dev",
+            thread_id="31",
+            title="Add rate limiting",
+            issue=ISSUE,
+        )
 
 
 def test_fence_pins_the_slashed_issue_branch():

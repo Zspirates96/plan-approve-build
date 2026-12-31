@@ -29,6 +29,15 @@ agent is needed. Script the behavior via the hooks:
 - ``mock.requests`` — every request handled, IN ORDER, as ``"METHOD
   host/path"`` (the host shows which role's server it landed on —
   ``mock-dev`` / ``mock-test`` / ``mock-production``);
+- ``mock.mcp_servers`` (+ ``mock.mcp_puts``, ``mock.fail_mcp_puts_remaining``,
+  ``mock.mcp_statuses``) — the runtime MCP injection routes:
+  ``PUT /api/experimental/mcp/{server}`` records the (name, config) in
+  ``mcp_puts`` and registers it in ``mcp_servers`` (204; the next
+  ``fail_mcp_puts_remaining`` PUTs answer 500 — the injection failure
+  contract); ``GET /api/mcp`` answers the real API's envelope
+  (``{location, data: [{name, status: {status}}]}``) from the registry —
+  every registered server reports ``connected`` unless ``mcp_statuses``
+  overrides it by name;
 - ``mock.models`` (+ ``mock.set_models(...)``) — the REGISTERED models
   ``GET /api/model`` lists (the Settings page's checkbox source via the
   dashboard proxy; empty by default, tests script the curated set);
@@ -139,6 +148,20 @@ class MockOpenCode:
         # Session ids the pipeline interrupted (the stop button's cleanup):
         # tests assert the stopped stage's session(s) got the interrupt.
         self.interrupts: list[str] = []
+        # -- runtime MCP injection (opencode/mcp_config.py) ------------------
+        # The registry the ``PUT /api/experimental/mcp/{server}`` calls build
+        # (name -> config body); ``GET /api/mcp`` reports it.
+        self.mcp_servers: dict[str, dict] = {}
+        # Every mcp PUT recorded, in order: {"name": ..., "config": ...}.
+        self.mcp_puts: list[dict] = []
+        # Next N mcp PUTs answer 500 (the injection failure-contract tests).
+        self.fail_mcp_puts_remaining = 0
+        # Optional name -> status override for ``GET /api/mcp`` (e.g.
+        # {"pipeline": "failed"}); unset -> every registered server reports
+        # "connected" (the real API lists an injected entry even when its
+        # binary/url is broken — the STATUS carries the failure, the entry
+        # stays, and the PUT itself still answered 204).
+        self.mcp_statuses: dict[str, str] | None = None
         # -- auto-model probe scripting (the resolver's two probes) ----------
         # Scripted "provider/id" strings whose availability probe (the
         # generate/text one-shot) must FAIL — "temporarily unavailable"
@@ -724,6 +747,32 @@ class MockOpenCode:
             if directory:
                 self.removed_worktrees.append(directory)
             return self._json(None, 204)
+
+        # MCP registry (the runtime toolchain injection — every issue's
+        # provisioning PUTs the pipeline + codegraph entries; see
+        # opencode/mcp_config.py). The envelope mirrors the real API
+        # (verified against opencode v2.6.x): {location, data: [{name,
+        # status: {status, error?}}]}.
+        m = re.fullmatch(r"/api/experimental/mcp/([^/]+)", path)
+        if m and method == "PUT":
+            if self.fail_mcp_puts_remaining > 0:
+                self.fail_mcp_puts_remaining -= 1
+                return self._json({"message": "mcp add failed (mock failure)"}, 500)
+            name = m.group(1)
+            config = body.get("config")
+            self.mcp_puts.append({"name": name, "config": config})
+            self.mcp_servers[name] = config if isinstance(config, dict) else {}
+            return self._json(None, 204)
+        if method == "GET" and path == "/api/mcp":
+            data = []
+            for name in self.mcp_servers:
+                status = "connected"
+                if self.mcp_statuses and name in self.mcp_statuses:
+                    status = self.mcp_statuses[name]
+                data.append({"name": name, "status": {"status": status}})
+            return self._json(
+                {"location": {"directory": self.project_dir}, "data": data}
+            )
 
         return self._json({"_tag": "NotFound", "message": f"unmocked route: {method} {path}"}, 404)
 
