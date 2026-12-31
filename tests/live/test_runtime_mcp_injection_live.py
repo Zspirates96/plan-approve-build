@@ -25,6 +25,17 @@ entries live "until restart", and the next issue re-injects with the
 current token, so rotation self-heals), and it never appears in pap
 source, git, the store, the dashboard, or prompts.
 
+WHAT "connected" MEANS IS LOCATION-SCOPED: the runtime MCP registry is
+per-LOCATION (directory), and agent sessions resolve MCP against the
+worktree location they run in — never the server's default (its process
+cwd). Every op below is therefore scoped to the fixture's ``worktree``
+location (a directory DIFFERENT from the server's cwd, like production's
+per-issue worktrees), and the scoping pin at the bottom asserts the
+DEFAULT location never receives the entries: the structural blind spot
+of the pre-fix live tests was reading status at the very location they
+injected, so an injection landing in the server's default location —
+invisible to every session — still "passed".
+
 It lives under ``tests/live`` and is therefore skipped by the unit suite. Set
 ``PAB_LIVE=1`` and boot the documented stack when running the complete live
 collection; this module itself needs only the locally installed OpenCode and
@@ -139,8 +150,11 @@ def _assert_no_token_on_disk(root: Path, token: str) -> None:
                 previous = window[-(len(needle) - 1):] if len(needle) > 1 else b""
 
 
-def _status_by_name(client: OpenCodeClient) -> dict[str, dict]:
-    listing = client.list_mcp_servers()
+def _status_by_name(client: OpenCodeClient, *, location: str) -> dict[str, dict]:
+    """The MCP registry FOR ``location`` — name -> status. ``location`` is
+    the worktree directory the sessions resolve (mandatory, like every MCP
+    op; an unscoped read says nothing about the sessions)."""
+    listing = client.list_mcp_servers(location=location)
     if not isinstance(listing, list):
         pytest.fail(f"GET /api/mcp returned an unexpected listing: {listing!r}")
     result: dict[str, dict] = {}
@@ -150,16 +164,41 @@ def _status_by_name(client: OpenCodeClient) -> dict[str, dict]:
     return result
 
 
+def _unscoped_names(base_url: str, password: str) -> list:
+    """The server's DEFAULT (unscoped) registry — a raw httpx read, because
+    the CLIENT refuses to make one (``location`` is mandatory: the unscoped
+    call IS the bug — it reads/writes the server's default location, where
+    no session resolves). The pre-fix live tests never read this: they
+    checked status at the very location they injected, so an entry landing
+    in the server's default location — invisible to every session — still
+    "passed". The scoping pin asserts this listing stays free of the
+    injected entries."""
+    resp = httpx.get(
+        f"{base_url}/api/mcp", auth=("opencode", password), timeout=10
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(data, list):
+        pytest.fail(f"unscoped GET /api/mcp returned an unexpected listing: {payload!r}")
+    return [
+        entry.get("name") for entry in data if isinstance(entry, dict)
+    ]
+
+
 def _wait_for_statuses(
     client: OpenCodeClient,
     expected: dict[str, str],
     *,
+    location: str,
     timeout: float = 30.0,
 ) -> dict[str, dict]:
+    """Poll ``location``'s registry until every expected name reports the
+    expected status (the gate/monitor's verdict, scoped the same way)."""
     deadline = time.monotonic() + timeout
     statuses: dict[str, dict] = {}
     while time.monotonic() < deadline:
-        statuses = _status_by_name(client)
+        statuses = _status_by_name(client, location=location)
         if all(
             statuses.get(name, {}).get("status") == status
             for name, status in expected.items()
@@ -224,6 +263,11 @@ def runtime_stack():
         prefix="pab-runtime-mcp-", ignore_cleanup_errors=True
     ) as temp_dir:
         root = Path(temp_dir)
+        # The sessions' LOCATION: a directory DIFFERENT from the server's cwd
+        # (root) — every MCP op below is scoped here, exactly as production
+        # scopes to each issue's worktree (the client refuses an unscoped
+        # call; the scoping pin asserts the default stays clean).
+        worktree = tempfile.mkdtemp(prefix="pab-worktree-")
         config_dir = root / "config"
         config_dir.mkdir()
         (config_dir / "opencode.json").write_text("{}", encoding="utf-8")
@@ -274,6 +318,8 @@ def runtime_stack():
                 "replacement_url": replacement_url,
                 "token": token,
                 "root": root,
+                # The sessions' location (a directory != the server's cwd).
+                "worktree": worktree,
                 "process": proc,
                 # The PRIMARY pipeline MCP app's handles — the incident-shape
                 # test stops and revives it (the fixture's teardown stops the
@@ -289,6 +335,7 @@ def runtime_stack():
             ):
                 server.should_exit = True
                 thread.join(timeout=10)
+            shutil.rmtree(worktree, ignore_errors=True)
 
 
 def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
@@ -302,9 +349,13 @@ def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
     against the real pipeline app with that bearer.
     """
     client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
+    location = runtime_stack["worktree"]
     try:
         outcome = ensure_mcp_servers(
-            client, url=runtime_stack["pipeline_url"], token=runtime_stack["token"]
+            client,
+            url=runtime_stack["pipeline_url"],
+            token=runtime_stack["token"],
+            location=location,
         )
         assert "pipeline" in outcome
         assert "codegraph" in outcome
@@ -312,6 +363,7 @@ def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
         statuses = _wait_for_statuses(
             client,
             {"pipeline": "connected", "codegraph": "connected"},
+            location=location,
         )
         assert statuses["pipeline"].get("status") == "connected", statuses
         # A failed/needs_auth entry can still be present; this assertion keeps
@@ -326,15 +378,20 @@ def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
             client,
             url=runtime_stack["replacement_url"],
             token=runtime_stack["token"],
+            location=location,
         )
         assert "pipeline" in replacement_outcome
         replaced = _wait_for_statuses(
             client,
             {"pipeline": "connected", "codegraph": "connected"},
+            location=location,
         )
         assert replaced["pipeline"].get("status") == "connected"
         assert "error" not in replaced["pipeline"]
-        names = [entry.get("name") for entry in client.list_mcp_servers()]
+        names = [
+            entry.get("name")
+            for entry in client.list_mcp_servers(location=location)
+        ]
         assert names.count("pipeline") == 1
         assert names.count("codegraph") == 1
 
@@ -382,6 +439,7 @@ def test_readiness_gate_sees_a_dead_bus_and_converges_after_revival(runtime_stac
     client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
     url = runtime_stack["pipeline_url"]
     token = runtime_stack["token"]
+    location = runtime_stack["worktree"]
     revived_server = None
     revived_thread = None
     try:
@@ -389,11 +447,17 @@ def test_readiness_gate_sees_a_dead_bus_and_converges_after_revival(runtime_stac
         #    hits a dead host, the gate refuses with the diagnosis.
         _stop_mcp(runtime_stack["mcp_server"], runtime_stack["mcp_thread"])
         with pytest.raises(McpBusUnavailable) as excinfo:
-            ensure_mcp_servers(client, url=url, token=token, ready_timeout=1.0)
+            ensure_mcp_servers(
+                client, url=url, token=token, ready_timeout=1.0,
+                location=location,
+            )
         message = str(excinfo.value)
         assert "not connected" in message
         assert "last observed status" in message
         assert url in message
+        # The diagnosis STAMPS the location: the registry is location-scoped,
+        # so WHERE the entry was checked is part of what the operator reads.
+        assert location in message
 
         # 2. Revive the bus on the SAME address (the port the injected entry
         #    carries) and re-inject with the SAME config: the gate's /connect
@@ -403,7 +467,10 @@ def test_readiness_gate_sees_a_dead_bus_and_converges_after_revival(runtime_stac
         port = int(url.rsplit(":", 1)[1].split("/")[0])
         revived_url, revived_server, revived_thread = _start_mcp(token, port)
         assert revived_url == url  # the entry's address never changed
-        outcome = ensure_mcp_servers(client, url=url, token=token, ready_timeout=60.0)
+        outcome = ensure_mcp_servers(
+            client, url=url, token=token, ready_timeout=60.0,
+            location=location,
+        )
         assert "connected" in outcome
     finally:
         if revived_server is not None:
@@ -430,30 +497,88 @@ def test_connect_route_revives_a_failed_entry(runtime_stack):
     client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
     url = runtime_stack["pipeline_url"]
     token = runtime_stack["token"]
+    location = runtime_stack["worktree"]
     revived_server = None
     revived_thread = None
     try:
         # 1. Dead bus at injection -> the entry fails.
         _stop_mcp(runtime_stack["mcp_server"], runtime_stack["mcp_thread"])
-        client.add_mcp_server("pipeline", pipeline_config(url, token))
-        _wait_for_statuses(client, {"pipeline": "failed"}, timeout=15.0)
+        client.add_mcp_server("pipeline", pipeline_config(url, token), location=location)
+        _wait_for_statuses(
+            client, {"pipeline": "failed"}, location=location, timeout=15.0
+        )
 
         # 2. Revive on the SAME address: passive recovery must NOT happen.
         port = int(url.rsplit(":", 1)[1].split("/")[0])
         _url, revived_server, revived_thread = _start_mcp(token, port)
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            statuses = _status_by_name(client)
+            statuses = _status_by_name(client, location=location)
             assert statuses.get("pipeline", {}).get("status") == "failed", (
                 f"the failed entry recovered PASSIVELY — stickiness is gone "
                 f"and the lever's premise changed: {statuses!r}"
             )
             time.sleep(0.25)
 
-        # 3. The lever: /connect forces the fresh dial -> connected.
-        client.connect_mcp_server("pipeline")
-        _wait_for_statuses(client, {"pipeline": "connected"}, timeout=15.0)
+        # 3. The lever: /connect forces the fresh dial -> connected. The lever
+        #    is scoped like every op: it re-dials the entry in the location
+        #    the SESSION resolves, never the server's default.
+        client.connect_mcp_server("pipeline", location=location)
+        _wait_for_statuses(
+            client, {"pipeline": "connected"}, location=location, timeout=15.0
+        )
     finally:
         if revived_server is not None:
             _stop_mcp(revived_server, revived_thread)
+        client.close()
+
+
+def test_injection_is_scoped_to_the_sessions_worktree_location(runtime_stack):
+    """The location-scoping pin — the pipeline-blind-session bug's exact
+    shape, reproduced and closed against the REAL server.
+
+    The bug: the runtime MCP registry is per-LOCATION, agent sessions resolve
+    MCP against the worktree location they run in, but the (pre-fix)
+    injector wrote through UNSCOPED routes — so ``pipeline`` landed in the
+    server's DEFAULT location (its process cwd) while every session resolved
+    its worktree's. The registry read said ``connected`` (at the default)
+    while no session ever saw the tools. The pre-fix live tests could not
+    catch this structurally: they read status at the very location they
+    injected.
+
+    What this pin proves, with the worktree location DIFFERENT from the
+    server's cwd (like production's per-issue worktrees):
+
+    1. Production injection scoped to the worktree converges to
+       ``connected`` THERE — what the sessions actually resolve.
+    2. The server's DEFAULT (unscoped) registry NEVER sees the entries —
+       the raw read the client refuses to make (location is mandatory) is
+       exactly the read that would have exposed the old bug.
+    """
+    client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
+    location = runtime_stack["worktree"]
+    try:
+        ensure_mcp_servers(
+            client,
+            url=runtime_stack["pipeline_url"],
+            token=runtime_stack["token"],
+            location=location,
+        )
+        statuses = _wait_for_statuses(
+            client,
+            {"pipeline": "connected", "codegraph": "connected"},
+            location=location,
+        )
+        assert statuses["pipeline"].get("status") == "connected", statuses
+        assert statuses["codegraph"].get("status") == "connected", statuses
+
+        # The differential: the DEFAULT location stayed clean — the injected
+        # entries exist ONLY where the sessions resolve them.
+        default_names = _unscoped_names(runtime_stack["url"], runtime_stack["password"])
+        assert "pipeline" not in default_names, (
+            "the injected pipeline entry leaked into the server's DEFAULT "
+            f"location — sessions in {location!r} would not resolve it: "
+            f"{default_names!r}"
+        )
+    finally:
         client.close()

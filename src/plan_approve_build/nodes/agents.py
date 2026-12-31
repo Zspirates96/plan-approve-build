@@ -108,7 +108,12 @@ from plan_approve_build.opencode.client import (
     parse_model_ref,
 )
 from plan_approve_build.opencode.github import GitHubApiError
-from plan_approve_build.opencode.mcp_config import ensure_mcp_servers, pipeline_connection
+from plan_approve_build.opencode.mcp_config import (
+    CODEGRAPH_SERVER,
+    PIPELINE_SERVER,
+    ensure_mcp_servers,
+    pipeline_connection,
+)
 from plan_approve_build.state import PipelineState
 
 log = logging.getLogger("plan_approve_build.nodes.agents")
@@ -854,6 +859,7 @@ class _ChannelMonitor:
         model: Any,
         kind: str | None,
         stats: dict,
+        directory: str,
     ):
         self._services = services
         self._role = role
@@ -862,6 +868,11 @@ class _ChannelMonitor:
         self._run_id = run_id
         self._model = model
         self._kind = kind
+        # The worktree directory the session runs in — the monitor's
+        # pipeline_connection verdict is scoped to it (the runtime MCP
+        # registry is LOCATION-scoped: the server's DEFAULT location says
+        # nothing about what THIS session's catalog resolved).
+        self._directory = directory
         # The shared verdict counters ({"nudges", "restarts"}) — the recycle
         # loop owns ``restarts``, the monitor owns ``nudges``; the stage
         # timeout's message rides both (honest diagnosis, never a bare
@@ -907,16 +918,20 @@ class _ChannelMonitor:
         if self._session_id in active:
             return
         # 2. Idle (and no report on file — the loop read the signal before
-        #    ticking): the channel decides.
+        #    ticking): the channel decides — scoped to the SESSION's location
+        #    (the worktree), never the server's default.
         try:
-            usable, status, detail = pipeline_connection(self._client)
+            usable, status, detail = pipeline_connection(
+                self._client, location=self._directory
+            )
         except Exception:  # noqa: BLE001 — an unreadable registry is no verdict
             return
         if not usable:
             extra = f" ({detail})" if detail else ""
             raise McpChannelDown(
                 f"the pipeline MCP is not connected on the '{self._role}' "
-                f"server (status: {status or 'unknown'}{extra}) while session "
+                f"server at location '{self._directory}' (status: "
+                f"{status or 'unknown'}{extra}) while session "
                 f"{self._session_id} sits idle without a report — the agent's "
                 f"report calls cannot land"
             )
@@ -968,23 +983,27 @@ class _ChannelMonitor:
             )
 
 
-def _inject_toolchain(services: Any, role: str, *, why: str) -> str:
-    """Re-assert the agent toolchain on one role's server: the ``pipeline`` +
-    ``codegraph`` injection AND its readiness gate (:func:`
+def _inject_toolchain(services: Any, role: str, *, why: str, location: str) -> str:
+    """Re-assert the agent toolchain on one role's server FOR ``location``
+    (the worktree directory the agent session runs in — the runtime MCP
+    registry is LOCATION-scoped, so the injection AND its readiness gate must
+    target the session's location, never the server's default): the
+    ``pipeline`` + ``codegraph`` injection AND its gate (:func:`
     plan_approve_build.opencode.mcp_config.ensure_mcp_servers` — registered is
     not available). The env pair is read here exactly as provisioning reads it
     (:func:`ensure_worktree`): the backend's OWN ``PAB_MCP_URL`` /
     ``MCP_AUTH_TOKEN``. Raises through the injection's failure contract
     (:class:`~plan_approve_build.opencode.mcp_config.McpBusUnavailable` when
     the bus never reaches ``connected`` within the gate's budget) — the
-    caller's node fails loudly with the diagnosis instead of creating a
-    session that cannot report."""
+    caller's node fails loudly with the diagnosis (observed status + location)
+    instead of creating a session that cannot report."""
     outcome = ensure_mcp_servers(
         services.client_for(role),
         url=os.environ.get("PAB_MCP_URL"),
         token=os.environ.get("MCP_AUTH_TOKEN"),
+        location=location,
     )
-    log.info("agent toolchain (%s — %s): %s", role, why, outcome)
+    log.info("agent toolchain (%s — %s @ %s): %s", role, why, location, outcome)
     return outcome
 
 
@@ -1989,12 +2008,15 @@ def ensure_worktree(
     non-empty downstream), and ensuring the server's AGENT TOOLCHAIN (the
     ``pipeline`` + ``codegraph`` MCP entries, :func:`
     plan_approve_build.opencode.mcp_config.ensure_mcp_servers` — injected at
-    EVERY call, before the early returns below, so drift/reinstalls/restarts
-    heal at the next node; a failed injection with the reporting bus absent
-    fails the node loudly here instead of burning its signal timeout). The
-    slow path (actual provisioning) also indexes the worktree with CodeGraph
-    (:func:`_init_codegraph` — best effort, never fatal). Every other git
-    action (fetch/sync/push/merge) belongs to the stage agents.
+    EVERY call AFTER the worktree is resolved, scoped to the worktree's
+    LOCATION (the runtime MCP registry is location-scoped: the entry must land
+    where the agent session resolves it, never the server's default), so
+    drift/reinstalls/restarts heal at the next node; a failed injection with
+    the reporting bus absent fails the node loudly here instead of burning its
+    signal timeout). The slow path (actual provisioning) also indexes the
+    worktree with CodeGraph (:func:`_init_codegraph` — best effort, never
+    fatal). Every other git action (fetch/sync/push/merge) belongs to the
+    stage agents.
 
     - ``dev``: branch ``issue/<slug>-<number>`` (``issue_branch_name`` — the
       issue number makes it unique, so start never collides) cut from the
@@ -2023,28 +2045,31 @@ def ensure_worktree(
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured — cannot set up the issue worktree")
-    # The agent toolchain: inject the MCP entries (pipeline + codegraph) on
-    # EVERY call — replace semantics — and BEFORE the already-set-up early
-    # returns on purpose: mid-issue restarts, config drift, and reinstalls
-    # heal at the next node (a resumed agent re-gets its tools with zero
-    # operator action). The failure contract lives in ensure_mcp_servers;
-    # the pipeline entry's bearer is resolved here from the backend's OWN
-    # environment (MCP_AUTH_TOKEN — the runtime registry cannot interpolate
-    # host-side {env:…} placeholders, opencode/mcp_config.py).
-    log.info(
-        "agent toolchain (%s): %s",
-        role,
-        ensure_mcp_servers(
-            services.client_for(role),
-            url=os.environ.get("PAB_MCP_URL"),
-            token=os.environ.get("MCP_AUTH_TOKEN"),
-        ),
-    )
     dev = role == "dev"
     selected = bool(state.get("base_branch")) and bool(state.get("target_branch"))
+    # The agent toolchain is injected AFTER the worktree is resolved (the
+    # runtime MCP registry is LOCATION-scoped — the entry must land in the
+    # WORKTREE's location, the directory the agent session runs in, never the
+    # server's default; opencode/client.py _mcp_scoped). It STILL runs on
+    # EVERY call — replace semantics — so mid-issue restarts, config drift,
+    # and reinstalls heal at the next node (a resumed agent re-gets its tools
+    # with zero operator action), INCLUDING the already-set-up early returns
+    # below (the worktree exists there, so its location is injectable). The
+    # failure contract lives in ensure_mcp_servers; the pipeline entry's
+    # bearer is resolved from the backend's OWN environment (MCP_AUTH_TOKEN —
+    # the runtime registry cannot interpolate host-side {env:…} placeholders,
+    # opencode/mcp_config.py).
     if dev and state.get("branch") and state.get("worktree") and selected:
+        _inject_toolchain(
+            services, role, why="node start (worktree present)",
+            location=str(state["worktree"]),
+        )
         return {}
     if not dev and state.get("branch") and state.get("test_worktree") and selected:
+        _inject_toolchain(
+            services, role, why="node start (worktree present)",
+            location=str(state["test_worktree"]),
+        )
         return {}
     directory = ensure_checkout(services, role, state)
     client = services.client_for(role)
@@ -2164,6 +2189,9 @@ def ensure_worktree(
     # worktree already exists and is already indexed). Best effort, never
     # fatal: the system initializes, the agents never do.
     _init_codegraph(client, worktree)
+    # The toolchain injection lands HERE — after the worktree exists — scoped
+    # to the worktree's location (the directory the agent session runs in).
+    _inject_toolchain(services, role, why="node start", location=worktree)
     return {
         "branch": branch,
         ("worktree" if dev else "test_worktree"): worktree,
@@ -2249,6 +2277,34 @@ def _remove_worktree(
     )
 
 
+def _sweep_worktree_mcp(services: Any, role: str, directory: str) -> None:
+    """Delete a torn-down worktree's runtime MCP entries (``pipeline`` +
+    ``codegraph``) from its LOCATION's runtime set — hygiene on worktree
+    teardown (:func:`cleanup_worktrees`).
+
+    The injection (:func:`~plan_approve_build.opencode.mcp_config.ensure_mcp_servers`)
+    adds both entries to the worktree's location-scoped runtime set and
+    NOTHING else removes them, so a deleted worktree would otherwise orphan
+    its entries forever (a long-lived server accrues one set per issue's
+    worktree). Best effort by contract — every delete is wrapped and a
+    failure (server down, entry already gone, a build without the route) is
+    swallowed: the worktree teardown must never break on MCP hygiene, a
+    swept-but-still-present worktree re-heals at the next ``ensure_worktree``
+    (replace semantics), and an orphan left behind is harmless too (it is
+    location-scoped to a directory no live session resolves)."""
+    if not directory:
+        return
+    try:
+        client = services.client_for(role)
+    except Exception:  # noqa: BLE001 — no server / missing registration: nothing to sweep
+        return
+    for name in (PIPELINE_SERVER, CODEGRAPH_SERVER):
+        try:
+            client.remove_mcp_server(name, location=directory)
+        except Exception:  # noqa: BLE001 — hygiene only; the teardown decides
+            pass
+
+
 def cleanup_worktrees(services: Any, state: PipelineState) -> tuple[dict, str]:
     """Delete the issue's dev + test worktrees — called at terminal states.
 
@@ -2276,6 +2332,13 @@ def cleanup_worktrees(services: Any, state: PipelineState) -> tuple[dict, str]:
     ):
         if not state.get(field):
             continue
+        # Sweep the worktree's runtime MCP entries FIRST (while the location
+        # still resolves) — hygiene: the injection added pipeline + codegraph
+        # to this worktree's location-scoped runtime set and NOTHING else
+        # removes them, so a torn-down worktree would orphan them forever.
+        # Best effort — never blocks the teardown (a swept-but-present
+        # worktree re-heals at the next ensure_worktree).
+        _sweep_worktree_mcp(services, role, str(state[field]))
         ok, error = _remove_worktree(services, role, state, field)
         if ok:
             updates[field] = None
@@ -2908,7 +2971,9 @@ def run_stage_agent(
         # .../connect forces a fresh dial in under a second). A bus that
         # never connects fails the node HERE — loudly, with the diagnosis —
         # instead of creating a session that can never report.
-        _inject_toolchain(services, role, why="pre-creation re-assert")
+        _inject_toolchain(
+            services, role, why="pre-creation re-assert", location=directory
+        )
         session_id = client.create_session(
             title=stage_id,
             directory=directory,
@@ -2975,6 +3040,7 @@ def run_stage_agent(
         model=model,
         kind=kind,
         stats=stats,
+        directory=directory,
     )
     # This run already sent its prompt (the intent marker carries the current
     # run_id — the session may be the state's own (a later round) or the one
@@ -3068,7 +3134,8 @@ def run_stage_agent(
             # HERE (McpBusUnavailable, loud, diagnosed) instead of spinning
             # replacements.
             _inject_toolchain(
-                services, role, why="session restart (reporting-channel outage)"
+                services, role, why="session restart (reporting-channel outage)",
+                location=directory,
             )
             session_id = client.create_session(
                 title=stage_id,

@@ -1246,7 +1246,8 @@ goes idle:
   report and the user's intent both outrank it): session ACTIVE → an agent
   that is still generating may yet report, nothing is done; session IDLE
   without a report → it reads the pipeline entry's connection status
-  (`GET /api/mcp`): NOT connected (absent / `failed` / `pending`) → raise
+  (`GET /api/mcp`, scoped to the session's worktree location — the runtime
+  registry is per-location): NOT connected (absent / `failed` / `pending`) → raise
   `McpChannelDown` — the report calls cannot land and waiting is pointless,
   so the wait REPLACES the session (discard — its registry entry swept
   best-effort with it, the GATED re-assert, a fresh session, the FULL brief
@@ -1595,9 +1596,15 @@ then cuts the branch/worktree on its first execution.
   **own** worktree on the testing server — two issues on the same repo never
   share a checkout.
 - **Agent-toolchain injection** (`opencode/mcp_config.py`): every
-  `ensure_worktree` call PUTs the `pipeline` + `codegraph` MCP entries onto
-  the role's server (`PUT /api/experimental/mcp/{server}`, replace
-  semantics) BEFORE the already-set-up early returns — mid-issue restarts,
+  `ensure_worktree` call injects the `pipeline` + `codegraph` MCP entries
+  onto the role's server (`PUT /api/experimental/mcp/{server}`, replace
+  semantics), SCOPED to the issue's worktree location
+  (`?location[directory]=<worktree>` — the runtime registry is
+  LOCATION-scoped and agent sessions resolve MCP against the worktree they
+  run in, never the server's default: unscoped injection lands where no
+  session looks, the pipeline-blind-session bug), AFTER the worktree is
+  resolved or created (the location must exist to be injectable) — and on
+  EVERY call, the already-set-up early returns included: mid-issue restarts,
   config drift, reinstalls, and token rotation heal at the next node with
   zero operator action (a resumed agent re-gets its tools). The entries
   mirror the committed repo shapes: `pipeline` (remote, `PAB_MCP_URL` + the
@@ -1613,8 +1620,10 @@ then cuts the branch/worktree on its first execution.
   connection while every later PUT "succeeds"; sessions created against it
   resolve WITHOUT the `pipeline_*` tools — a catalog is snapshotted at
   creation; issue thread-3's post-mortem). So the injector no longer stops at
-  the PUT: after it lands, `ensure_mcp_servers` polls `GET /api/mcp` until the
-  pipeline entry reports `connected` (5s poll; each 30s window that ends
+  the PUT: after it lands, `ensure_mcp_servers` polls the worktree location's
+  registry (`GET /api/mcp?location[directory]=<worktree>` — the gate must
+  check the location the session resolves) until the pipeline entry reports
+  `connected` (5s poll; each 30s window that ends
   without `connected` fires the revival lever at most twice, and every lever
   gets one full window of observation time — ~90s total) — a stuck entry is
   STICKY (verified live,
@@ -1627,10 +1636,12 @@ then cuts the branch/worktree on its first execution.
   same cadence — a disconnected entry is re-connected; a genuine token
   mismatch survives the re-dials and is named at the end). Budget exhausted
   → `McpBusUnavailable`: the node fails LOUDLY at provisioning with the
-  OBSERVED status + the entry's error detail + the host URL —
+  OBSERVED status + the entry's error detail + the host URL + the location
+  the entry was checked at (the registry is LOCATION-scoped — where it was
+  checked is part of the diagnosis) —
   failing early beats the silent 2h `AgentSignalTimeout` a missing or dead
   registration used to cause. A failed PUT with the bus confirmed ABSENT
-  (re-check via `GET /api/mcp`) fails the same loud way BEFORE the gate;
+  (re-check via the location's `GET /api/mcp`) fails the same loud way BEFORE the gate;
   PUT failed but bus present → logged, the GATE decides (present is not
   available). `run_stage_agent` re-asserts the whole thing (gate included)
   immediately before every fresh session's create — the pre-creation
@@ -1669,7 +1680,14 @@ then cuts the branch/worktree on its first execution.
   state (`done`, the escalation `cancel`, a terminal `escalated` stage):
   forced via the worktree API (`DELETE /api/worktree`, `force`) when the repo
   has a project registration, else `git worktree remove --force` through the
-  shell. **Branch handling differs by exit**: `done` NEVER deletes the branch
+  shell. Each teardown SWEEPS the worktree's runtime MCP entries FIRST
+  (`DELETE /api/experimental/mcp/{name}?location[directory]=<worktree>` for
+  `pipeline` + `codegraph`): the injection added them to the worktree's
+  location-scoped runtime set and nothing else removes them, so a torn-down
+  worktree would otherwise orphan its entries forever (a long-lived server
+  accrues one set per issue). Best effort — a refused delete never breaks
+  the terminal transition, and an orphan is location-scoped to a directory
+  no live session resolves. **Branch handling differs by exit**: `done` NEVER deletes the branch
   (merged or not — the merged PR is the record, an unmerged branch may still
   be wanted; the dashboard's PR panel renders it afterwards). The terminal
   `escalated` config stage keeps the GUARDED cleanup
@@ -1792,7 +1810,7 @@ timeouts raise `OpenCodeTimeout`. Routes used:
 | session shell | `POST /api/session/{id}/shell` — run one command IN a session (the CI verify / deploy stages): executes in the session's working directory, BLOCKS until the command exits (204), and the run shows in the web UI as a session shell message. `run_session_shell_command` GETs the client-chosen message id FIRST — a crash re-run recovers the command's result (running → poll; finished → read back) instead of running it twice; a 404 POSTs fresh |
 | worktrees | `GET`/`POST`/`DELETE /api/worktree` |
 | projects | `GET /api/project` (`find_project` matches the canonical directory) |
-| mcp | `PUT /api/experimental/mcp/{name}` (add OR REPLACE an MCP server at runtime — the agent-toolchain injection, 204; `opencode/mcp_config.py`), `GET /api/mcp` (the registry with per-server status `connected`/`pending`/`failed`/`needs_auth`/`disabled` — the `{location, data}` envelope; the presence re-check behind the injection failure contract) |
+| mcp | `PUT /api/experimental/mcp/{name}` (add OR REPLACE an MCP server at runtime — the agent-toolchain injection, 204; `opencode/mcp_config.py`), `GET /api/mcp` (the registry with per-server status `connected`/`pending`/`failed`/`needs_auth`/`disabled` — the `{location, data}` envelope; the presence re-check behind the injection failure contract), `POST /api/experimental/mcp/{name}/connect` (the gate's revival lever — forces a fresh dial; a `failed` entry is sticky and never recovers passively), `DELETE /api/experimental/mcp/{name}` (the worktree-teardown sweep). EVERY route is LOCATION-scoped (`?location[directory]=<worktree>`): the runtime registry is per-location and sessions resolve their worktree's — an unscoped call reads/writes the server's DEFAULT location, where no agent session looks |
 | permissions | `GET /api/permission/request`, `POST /api/session/{id}/permission/{rid}/reply` |
 
 `run_shell_command` runs a command to completion (poll 0.5s; on timeout the
@@ -1815,15 +1833,34 @@ the FIRST slash) or `{providerID, id}`.
 The agent toolchain guarantee ([§7](#worktrees-ensure_worktree)): an agent
 stage's result IS the signal it reports through the pipeline MCP server, so a
 server without the `pipeline` entry gives its agents no way to report.
-`ensure_mcp_servers(client, url=PAB_MCP_URL, token=MCP_AUTH_TOKEN)` injects
-the two fixed entries — `pipeline` (remote: `PAB_MCP_URL` + `oauth: false` +
+`ensure_mcp_servers(client, url=PAB_MCP_URL, token=MCP_AUTH_TOKEN, location=<worktree>)`
+injects the two fixed entries — `pipeline` (remote: `PAB_MCP_URL` + `oauth: false` +
 the stack bearer resolved by the backend from its OWN `MCP_AUTH_TOKEN`
 environment) and `codegraph` (local: `codegraph serve --mcp`, `codemode:
 false` for the flat tool names the root AGENTS.md convention uses) —
 mirroring the committed repo `opencode.json` shapes, at every
-`ensure_worktree` call (replace semantics: drift, reinstalls, `opencode
-serve` restarts, and token rotation self-heal at the next node; the URL is
-operator-set env, validated http(s)).
+`ensure_worktree` call AFTER the worktree is resolved (the entry must land
+in the worktree's location — see below), with replace semantics: drift,
+reinstalls, `opencode serve` restarts, and token rotation self-heal at the
+next node; the URL is operator-set env, validated http(s).
+
+**The registry is LOCATION-scoped (the pipeline-blind-session bug)**:
+OpenCode's runtime MCP registry is per-LOCATION (directory) — entries exist
+in a given directory's runtime set, and agent sessions resolve MCP against
+the worktree location they RUN in, never the server's default (its process
+cwd). The pre-fix injector wrote through unscoped routes, so `pipeline`
+landed in the server's DEFAULT location: registry reads said `connected`
+(there) while no session ever saw the tools — issue thread-3's post-mortem.
+Every MCP operation therefore carries the issue's worktree directory as a
+MANDATORY keyword (`location=`; `client.py`'s `_mcp_scoped` appends the
+deepObject `location[directory]` query): the injection PUTs, the gate's
+poll, the `/connect` lever, the presence re-check, and the worktree-teardown
+sweep. There is NO default — an omitted scope IS the bug (an empty
+`location` fails loudly before any PUT, like the env pair). The live pin
+(`tests/live/test_runtime_mcp_injection_live.py`) injects at a location
+DIFFERENT from the server's cwd and asserts the default location stays
+clean — the differential the pre-fix live tests structurally could not
+make (they read status at the very location they injected).
 
 **Why the bearer is literal (verified constraint, opencode v2.6.x)**: the
 runtime MCP registry does NOT resolve host-side `{env:…}` placeholders —
@@ -1846,23 +1883,25 @@ environment, `{env:…}` placeholder) remains for hand registration and
 interactive sessions ([setup.md §2](setup.md)).
 
 The failure contract lives with it: failed injection + bus ABSENT (re-checked
-via `list_mcp_servers`) → loud, actionable node failure; bus present →
+via the location's `list_mcp_servers`) → loud, actionable node failure; bus present →
 logged — and then the **readiness gate** decides: registered is not
-available, so `ensure_mcp_servers` polls `GET /api/mcp` until the pipeline
+available, so `ensure_mcp_servers` polls the worktree location's registry
+(`GET /api/mcp?location[directory]=<worktree>` — the gate must check the
+location the session resolves) until the pipeline
 entry reports `connected` (5s poll; each 30s window that ends without
 `connected` fires the revival lever at most twice, and every lever gets one
 full window of observation time — ~90s total. The lever forces a fresh
-dial: `POST
+dial — scoped like every op: it re-dials the entry the SESSION resolves — : `POST
 /api/experimental/mcp/{name}/connect` — verified live against v2.6.7: a
 stuck entry is sticky, a same-config replace-PUT provokes nothing, but
 `/connect` revives `failed`/`disabled` in under a second and is a safe no-op
 on connected; no fallback by design) — budget exhausted →
 `McpBusUnavailable`, loud and diagnosed (the observed status + the host
-URL; `needs_auth`/`disabled` are not terminal — they ride the cadence and a
+URL + the location the entry was checked at; `needs_auth`/`disabled` are not terminal — they ride the cadence and a
 genuine token mismatch is named at the end); codegraph failures → logged
 never fatal (the gate never applies to it); `PAB_MCP_URL` OR
-`MCP_AUTH_TOKEN` unset → loud failure before any PUT (the reporting bus
-cannot be registered without both). Dev + test roles
+`MCP_AUTH_TOKEN` unset — or `location` empty — → loud failure before any PUT (the reporting bus
+cannot be registered without both, and not WHERE the sessions resolve). Dev + test roles
 only (the production role's sessions are shell-only — nothing to report).
 The injected set is fixed — no per-server opt-out env: self-healing
 injection owns the toolchain on the servers pap drives (the trade-off is
@@ -2291,7 +2330,7 @@ failure retries an agent stage in a NEW session, github/other + shell stages kee
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; manual `order` sorts before the FIFO block (ties break on `enqueued_at`; a malformed order is ignored); FIFO by `enqueued_at` (not creation time); slot accounting (`busy`/`interrupted` + `planning`/`running` hold; `interrupted`+`awaiting_gate`/`escalated` RELEASE theirs — a busy-but-not-caught-up resume mid-flight counts, `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); the DECISION items (a `resume` payload resumes an `escalated`/`awaiting_gate` thread with the card's exact command — never the fresh-start input; a non-decision-point / deleted thread prunes; 409 prunes without bookkeeping; a stranded 400 "Cannot resume" prunes loudly with NO demote; the attempt cap dequeues WITHOUT demoting — the card is the manual retry; a top-of-queue decision dispatches before older FIFO items and still respects concurrency); the platform-kill watchdog (errored-thread zombies in BOTH shapes: the PENDING-TASK kill — issue 13 — gets the escalation write + command-form recovery run re-executing the pending node, with platform-origin error texts tagged honestly — reaper / job timeout, the raw text preserved inside the tag, a genuine error passing through verbatim; the NEXT-LESS lost resume — issue 36, a resume crashed mid-apply having consumed the interrupt without applying its writes: `next` empty, no interrupt, latest run `error` — gets the operator's surgery automated: an `as_node` state write routed to `escalated` by `stage_error` + a checkpoint-only resume run started from the state write's new checkpoint id; node resolution escalation context → `stage_error` → last non-gate/non-terminal timeline node, unresolvable → a loud skip; context-preserving vs full-context-writing variants — no `platform_kill` marker on the repair run; pending interrupt / non-`error` latest run → skip; a failed runs fetch proceeds on the default text (an errored row with NO runs at all too, on the lost default); idempotent across ticks; 409 tolerated; 500 keeps the state write with no retry; a failed repair write never blocks the scan; the checkpoint-id GET fallback when the POST envelope drifts — and NO run on a guessed id when BOTH sources drift; the preserve variant adds a missing `stage_error` back (the router routes on its truthiness); the pending-path zombie likewise proceeds on the default text when its runs fetch fails); the zombie-run sweep (terminal status + frozen `interrupted` run + stale timestamp → the thread is DELETED with its pin/queue/draft items; legit interrupts, fresh timestamps, pending interrupts, busy threads, and draft/queued are never touched; runs while paused; one bad thread never blocks the rest; the scan cap drains a backlog without starving; the zombie is gone before the slot count searches the candidate sets); the agent-error escalation pass (a gate-paused thread with a pending marker is resumed with the gate's escalate decision even when the marker names an earlier reporting stage — the marker stands for the gate's merge and origin attribution; an escalation-decision thread prunes it; a running thread leaves it; terminal/missing threads prune it; a 409 keeps the marker for the next tick; consumed tombstones are pruned; runs while paused; the cap drains a backlog without starving; one bad thread never blocks the rest); and the write surface — the worker writes nothing but queue-item prunes/updates, the demote, and the sweep's thread + item deletions |
 | `tests/test_mcp_server.py` | Unit tests of the **pipeline MCP server** (the Aegra store API faked at the transport level, user-scoping emulated): registry resolution, kind validation (the wrong tool for a stage is rejected; `report_error` is allowed everywhere), the signal writes, the actionable error strings (unregistered session, missing session id, store blip → retry), the event-bus publisher (the poke rides AFTER the store write with the marker's status + stage key; a publish failure never fails the submit; no Redis → publishing is a no-op), the tool SCHEMAS (the SDK `Context` never leaks into a tool's schema), the late-report agent-error marker (a stamped session's `report_error` writes it next to the dead-lettered signal; an unstamped one writes no marker; a marker-write failure answers the retryable error), the tool DESCRIPTIONS (every submit tool's description carries its signature + the one-shot rule; `report_error`'s carries its guard exemption + caller-stage escalation outcome), and the bearer auth middleware (everything but `/health` gated) |
-| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `FakeStore` is the in-memory LangGraph store; `FakeRedis`/`FakePubSub` are the event bus's wake-up double (publish queues a poke; the wait loop drains it — no sockets, no timing); `SignalBus` simulates the pipeline MCP server — on every mocked agent reply it converts the free-form verdict texts the tests script into the structured tool payloads, writes them where the node waits, AND pokes the thread's channel (the production parsers are gone — the tools' schemas ARE the contract); the MCP injection hooks record the runtime toolchain PUTs (`mcp_puts` name+config, the `mcp_servers` registry, `fail_mcp_puts_remaining` failure scripting, `mcp_statuses` overrides — `GET /api/mcp` answers the real API's `{location, data}` envelope — plus `mcp_reads` counting the registry reads and `mcp_status_callable` scripting the pipeline status PER read, the readiness gate's / monitor's convergence scripts), and the in-wait channel monitor's knobs (`nudges` recording the nudge texts — the bus stays silent on them unless scripted, `silent_prompts_remaining` scripting an agent that never reports, `nudge_reports_after` making the Nth nudge comply, `all_sessions_running` making `/api/session/active` report everything running); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
+| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `FakeStore` is the in-memory LangGraph store; `FakeRedis`/`FakePubSub` are the event bus's wake-up double (publish queues a poke; the wait loop drains it — no sockets, no timing); `SignalBus` simulates the pipeline MCP server — on every mocked agent reply it converts the free-form verdict texts the tests script into the structured tool payloads, writes them where the node waits, AND pokes the thread's channel (the production parsers are gone — the tools' schemas ARE the contract); the MCP injection hooks record the runtime toolchain PUTs (`mcp_puts` name+config+location — the location from the query's `location[directory]`, the runtime registry being per-location — the `mcp_servers` registry, `fail_mcp_puts_remaining` failure scripting, `mcp_statuses` overrides — `GET /api/mcp` answers the real API's `{location, data}` envelope — plus `mcp_reads` counting the registry reads, `mcp_connects` / `mcp_removes` recording the /connect lever's and the worktree-teardown sweep's calls, `fail_mcp_removes_remaining` scripting refused hygiene deletes, and `mcp_status_callable` scripting the pipeline status PER read, the readiness gate's / monitor's convergence scripts), and the in-wait channel monitor's knobs (`nudges` recording the nudge texts — the bus stays silent on them unless scripted, `silent_prompts_remaining` scripting an agent that never reports, `nudge_reports_after` making the Nth nudge comply, `all_sessions_running` making `/api/session/active` report everything running); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
 
 Behavior worth knowing before changing code: the loop caps, the two note
 channels, the pin rules, the store-side session tracking, and the queue's

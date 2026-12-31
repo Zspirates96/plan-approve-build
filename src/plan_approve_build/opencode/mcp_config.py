@@ -225,29 +225,36 @@ def _pipeline_entry(listing: Any) -> tuple[str | None, Any]:
     return None, None
 
 
-def pipeline_connection(client: Any) -> tuple[bool, str | None, str | None]:
-    """``(usable, status, detail)`` for the ``pipeline`` entry on one OpenCode
-    server: ``usable`` is True ONLY at ``connected`` (the entry absent, or
-    ``pending``/``failed``/``needs_auth``/``disabled``, means the agent's
-    report calls cannot land). ``status``/``detail`` ride the caller's
-    diagnostics (the gate's failure message, the channel monitor's logs).
-    Raises when the registry itself is unreadable (the server is down) —
-    callers decide whether that is a blip (keep polling) or a failure."""
-    status, entry = _pipeline_entry(client.list_mcp_servers())
+def pipeline_connection(client: Any, *, location: str) -> tuple[bool, str | None, str | None]:
+    """``(usable, status, detail)`` for the ``pipeline`` entry in one OpenCode
+    server's ``location`` registry: ``usable`` is True ONLY at ``connected``
+    (the entry absent, or ``pending``/``failed``/``needs_auth``/``disabled``,
+    means the agent's report calls cannot land). ``location`` (the worktree
+    directory the agent session runs in) is REQUIRED — the runtime MCP
+    registry is LOCATION-scoped, so the server's DEFAULT location says
+    nothing about what the session actually resolves
+    (opencode/client.py ``_mcp_scoped``). ``status``/``detail`` ride the
+    caller's diagnostics (the gate's failure message, the channel monitor's
+    logs). Raises when the registry itself is unreadable (the server is down)
+    — callers decide whether that is a blip (keep polling) or a failure."""
+    status, entry = _pipeline_entry(client.list_mcp_servers(location=location))
     return status == "connected", status, _entry_error(entry)
 
 
-def _bus_diagnosis(status: str | None, detail: str | None, url: str) -> str:
+def _bus_diagnosis(status: str | None, detail: str | None, url: str, location: str) -> str:
     """The gate failure's actionable message: the OBSERVED state (never a
     generic timeout) — ``needs_auth`` is the token mismatch (the report's
     "auth failures look identical to downtime"), the rest the
-    reachability/reconnect failure."""
+    reachability/reconnect failure. ``location`` (the worktree directory the
+    session would run in) is STAMPED in: the registry is location-scoped, so
+    WHERE the entry was checked is part of the diagnosis."""
+    where = f" at location '{location}'" if location else ""
     if status == "needs_auth":
         return (
             "the pipeline MCP reporting bus is registered on the OpenCode "
-            "server but NOT connected after the readiness wait — status "
-            "'needs_auth': the bearer the runtime entry carries is being "
-            "rejected (HTTP 401 from the MCP host). The backend's "
+            f"server{where} but NOT connected after the readiness wait — "
+            "status 'needs_auth': the bearer the runtime entry carries is "
+            "being rejected (HTTP 401 from the MCP host). The backend's "
             "MCP_AUTH_TOKEN and the MCP service's token do not match — "
             "align them (the same MCP_AUTH_TOKEN secret on both sides, "
             "docker-compose / .env) and retry. A session created against "
@@ -262,18 +269,20 @@ def _bus_diagnosis(status: str | None, detail: str | None, url: str) -> str:
     extra = f" ({detail})" if detail else ""
     return (
         f"the pipeline MCP reporting bus is not connected on the OpenCode "
-        f"server after the readiness wait — {observed}{extra}. The server "
-        f"cannot reach the pipeline MCP host ({url}), or its MCP client gave "
-        f"up reconnecting: check that the pipeline MCP service is up (its "
-        f"/health answers unauthenticated) and that PAB_MCP_URL is reachable "
-        f"FROM the OpenCode server. A session created against this state "
-        f"cannot call its submit tools, so this fails here instead of "
-        f"burning the stage's signal timeout."
+        f"server{where} after the readiness wait — {observed}{extra}. The "
+        f"server cannot reach the pipeline MCP host ({url}), or its MCP "
+        f"client gave up reconnecting: check that the pipeline MCP service "
+        f"is up (its /health answers unauthenticated) and that PAB_MCP_URL "
+        f"is reachable FROM the OpenCode server. A session created against "
+        f"this state cannot call its submit tools, so this fails here "
+        f"instead of burning the stage's signal timeout."
     )
 
 
-def _force_reconnect(client: Any) -> None:
-    """The revival lever: make the OpenCode server RE-DIAL the pipeline MCP.
+def _force_reconnect(client: Any, *, location: str) -> None:
+    """The revival lever: make the OpenCode server RE-DIAL the pipeline MCP
+    in ``location`` (the worktree the session runs in — the lever must re-dial
+    the entry the SESSION resolves, not the server's default location).
 
     ``POST /api/experimental/mcp/pipeline/connect`` — verified live against
     opencode v2.6.7: a ``failed`` entry never recovers on its own, and a
@@ -284,10 +293,11 @@ def _force_reconnect(client: Any) -> None:
     without the route, a server blip) never masks the polling verdict (the
     gate's deadline decides)."""
     try:
-        client.connect_mcp_server(PIPELINE_SERVER)
+        client.connect_mcp_server(PIPELINE_SERVER, location=location)
         log.info(
             "pipeline MCP not connected — forced a fresh connection "
-            "(POST /api/experimental/mcp/pipeline/connect)"
+            "(POST /api/experimental/mcp/pipeline/connect, location %s)",
+            location,
         )
     except Exception as exc:  # noqa: BLE001 — the polling verdict stands
         log.warning(
@@ -297,38 +307,41 @@ def _force_reconnect(client: Any) -> None:
         )
 
 
-def _wait_pipeline_ready(client: Any, *, url: str, timeout: float) -> None:
-    """The readiness gate: poll ``GET /api/mcp`` until the ``pipeline`` entry
-    reports ``connected`` (see the module docstring — registered is not
-    available). The cadence: a read every :data:`MCP_READY_POLL_SECS`; each
-    :data:`MCP_GATE_WINDOW_SECS` window that ends without ``connected`` fires
-    the revival lever (:func:`_force_reconnect` — a ``failed`` entry is
-    sticky and passive reading can never heal it, verified live) at most
+def _wait_pipeline_ready(client: Any, *, url: str, timeout: float, location: str) -> None:
+    """The readiness gate: poll ``GET /api/mcp`` FOR ``location`` (the
+    worktree directory the agent session runs in) until the ``pipeline``
+    entry reports ``connected`` (see the module docstring — registered is not
+    available, and the registry is LOCATION-scoped: the gate must check the
+    location the session resolves, never the server's default). The cadence:
+    a read every :data:`MCP_READY_POLL_SECS`; each :data:`MCP_GATE_WINDOW_SECS`
+    window that ends without ``connected`` fires the revival lever
+    (:func:`_force_reconnect` — a ``failed`` entry is sticky and passive
+    reading can never heal it, verified live) at most
     :data:`MCP_GATE_LEVER_ATTEMPTS` times — every lever gets one full window
     of observation time. NO status is terminal: ``needs_auth``/``disabled``
     ride the same cadence (a disconnected entry is re-connected; a genuine
     token mismatch survives the levers and is diagnosed at the end). Raises
     :class:`McpBusUnavailable` (the diagnosis: the last observed status +
-    the entry's error detail + the host URL) when ``timeout`` expires
-    without ``connected``."""
+    the entry's error detail + the host URL + the location) when ``timeout``
+    expires without ``connected``."""
     started = time.monotonic()
     deadline = started + max(0.0, float(timeout))
     next_lever = started + MCP_GATE_WINDOW_SECS
     levers = 0
     while True:
         try:
-            usable, status, detail = pipeline_connection(client)
+            usable, status, detail = pipeline_connection(client, location=location)
         except Exception as exc:  # noqa: BLE001 — a registry blip is not yet a verdict
             usable, status, detail = False, None, f"registry read failed: {exc}"
         if usable:
             return
         now = time.monotonic()
         if now >= next_lever and levers < MCP_GATE_LEVER_ATTEMPTS:
-            _force_reconnect(client)
+            _force_reconnect(client, location=location)
             levers += 1
             next_lever += MCP_GATE_WINDOW_SECS
         if time.monotonic() >= deadline:
-            raise McpBusUnavailable(_bus_diagnosis(status, detail, url))
+            raise McpBusUnavailable(_bus_diagnosis(status, detail, url, location))
         time.sleep(min(MCP_READY_POLL_SECS, max(0.0, deadline - time.monotonic())))
 
 
@@ -388,12 +401,13 @@ def _server_names(listing: Any) -> set[str]:
     return set()
 
 
-def _pipeline_registered(client: Any) -> bool:
-    """Whether the server's MCP registry currently carries ``pipeline`` (the
-    presence re-check behind the failure contract). Raises when the server is
-    unreachable — the caller treats that as a loud failure too (presence
-    UNCONFIRMED is not "present")."""
-    return PIPELINE_SERVER in _server_names(client.list_mcp_servers())
+def _pipeline_registered(client: Any, *, location: str) -> bool:
+    """Whether the server's MCP registry FOR ``location`` currently carries
+    ``pipeline`` (the presence re-check behind the failure contract — scoped
+    to the location the session runs in, like every other MCP read). Raises
+    when the server is unreachable — the caller treats that as a loud failure
+    too (presence UNCONFIRMED is not "present")."""
+    return PIPELINE_SERVER in _server_names(client.list_mcp_servers(location=location))
 
 
 def ensure_mcp_servers(
@@ -401,17 +415,25 @@ def ensure_mcp_servers(
     *,
     url: str | None = None,
     token: str | None = None,
+    location: str,
     ready_timeout: float | None = None,
 ) -> str:
     """Inject the agent toolchain (``pipeline`` + ``codegraph``) into one
-    OpenCode server — called at the TOP of every ``ensure_worktree`` (before
-    the already-set-up early returns, deliberately: mid-issue restarts,
-    config drift, and reinstalls heal at the next node — a resumed agent
-    re-gets its tools with zero operator action), and again immediately
+    OpenCode server's ``location`` runtime MCP set — called at every
+    ``ensure_worktree`` AFTER the issue's worktree is resolved/created (the
+    entry must land in the WORKTREE's location — the directory the agent
+    session runs in — never the server's default), and again immediately
     before every FRESH agent session is created (the pre-creation re-assert —
     :func:`plan_approve_build.nodes.agents.run_stage_agent`: the session's
     catalog resolves at creation, so it must resolve against a
-    verified-CONNECTED entry).
+    verified-CONNECTED entry in THAT location).
+
+    ``location`` (the absolute worktree directory) is REQUIRED: the OpenCode
+    runtime MCP registry is LOCATION-scoped, so an injection (or a gate
+    read) against the server's default location says nothing about what the
+    issue's worktree sessions resolve — the exact split that once hid
+    ``pipeline`` from every agent session while the registry read
+    ``connected``.
 
     ``url`` is ``PAB_MCP_URL`` and ``token`` is ``MCP_AUTH_TOKEN`` — both the
     backend's environment: the URL is the address the OpenCode servers use
@@ -420,25 +442,46 @@ def ensure_mcp_servers(
     resolve host-side placeholders — module docstring). EITHER unset → LOUD
     failure (:class:`RuntimeError` naming what is missing, before any PUT):
     the reporting bus cannot be registered without both, so provisioning
-    fails here instead of running agents that cannot report. PUT-per-call =
-    replace semantics: the current env values are re-asserted every issue,
-    so a changed URL or a rotated token converges at the next run.
+    fails here instead of running agents that cannot report. An empty
+    ``location`` fails the same way (the caller's contract, not an env knob).
+    PUT-per-call = replace semantics: the current env values are re-asserted
+    every issue, so a changed URL or a rotated token converges at the next
+    run.
 
     After the pipeline entry lands, the READINESS GATE runs before the
     codegraph PUT (a failing pipeline gate must not waste the codegraph PUT,
     same shape as the absent-entry ladder): :func:`_wait_pipeline_ready`
-    polls until the entry reports ``connected`` — registered is not
-    available (module docstring) — and raises :class:`McpBusUnavailable`
-    with the diagnosis when it never does. ``ready_timeout`` overrides the
-    gate's budget (seconds; the test seam — ``None`` = the full cadence:
-    windows x (levers + 1), ~90s by default).
+    polls ``location``'s registry until the entry reports ``connected`` —
+    registered is not available, AND the check is scoped to the location the
+    session resolves (module docstring) — and raises :class:`McpBusUnavailable`
+    with the diagnosis (observed status + error detail + host URL + location)
+    when it never does. ``ready_timeout`` overrides the gate's budget
+    (seconds; the test seam — ``None`` = the full cadence: windows x (levers
+    + 1), ~90s by default).
 
     Returns a short outcome string for the provisioning log (the failure
     contract above decides what raises and what only warns).
     """
     url = (url or "").strip()
     token = (token or "").strip()
+    location = (location or "").strip()
     outcomes: list[str] = []
+
+    if not location:
+        # LOUD, before ANY PUT: location is the CALLER's contract (the
+        # worktree directory the agent session runs in), not an env knob. The
+        # runtime MCP registry is LOCATION-scoped — an injection (or a gate
+        # read) against the server's default location lands/reads where no
+        # agent session resolves it (the pipeline-blind-session failure).
+        raise RuntimeError(
+            "ensure_mcp_servers requires 'location' — the absolute worktree "
+            "directory the agent session runs in. The OpenCode runtime MCP "
+            "registry is LOCATION-scoped: injecting without it (or against "
+            "the server's default location) registers the entry where no "
+            "session resolves it, so the agents would be unable to report. "
+            "Every provisioning / pre-creation / restart injection passes "
+            "the issue's worktree directory."
+        )
 
     missing = [
         name
@@ -469,10 +512,12 @@ def ensure_mcp_servers(
         )
     pre_existing = False
     try:
-        client.add_mcp_server(PIPELINE_SERVER, pipeline_config(url, token))
+        client.add_mcp_server(
+            PIPELINE_SERVER, pipeline_config(url, token), location=location
+        )
     except Exception as exc:  # noqa: BLE001 — the contract decides below
         try:
-            present = _pipeline_registered(client)
+            present = _pipeline_registered(client, location=location)
         except Exception as check_exc:  # noqa: BLE001
             raise RuntimeError(
                 f"cannot inject the pipeline MCP server into the OpenCode "
@@ -510,6 +555,7 @@ def ensure_mcp_servers(
             if ready_timeout is None
             else max(0.0, float(ready_timeout))
         ),
+        location=location,
     )
     outcomes.append(
         f"{PIPELINE_SERVER} (pre-existing, connected)"
@@ -518,7 +564,7 @@ def ensure_mcp_servers(
     )
 
     try:
-        client.add_mcp_server(CODEGRAPH_SERVER, codegraph_config())
+        client.add_mcp_server(CODEGRAPH_SERVER, codegraph_config(), location=location)
         outcomes.append(CODEGRAPH_SERVER)
     except Exception as exc:  # noqa: BLE001 — never fatal by contract
         log.warning(

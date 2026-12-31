@@ -615,12 +615,32 @@ class OpenCodeClient:
 
     # -- mcp ------------------------------------------------------------------
 
-    def add_mcp_server(self, name: str, config: dict) -> None:
-        """Add (or REPLACE) an MCP server at runtime
+    def _mcp_scoped(self, path: str, location: str) -> str:
+        """Append the MANDATORY location scope (deepObject
+        ``location[directory]``) to an MCP route.
+
+        OpenCode scopes the runtime MCP registry per LOCATION (directory /
+        project): an unscoped call reads/writes the server's DEFAULT location,
+        while agent SESSIONS run in each issue's worktree location and resolve
+        MCP against THAT. This is exactly the split that hid ``pipeline`` from
+        every agent session — it was injected into the server's default
+        location while the sessions resolved their worktree's. So every MCP
+        operation carries the worktree directory its session runs in.
+        ``location`` is the absolute directory and is REQUIRED (no default —
+        an omitted scope is the bug this prevents)."""
+        return f"{path}?location[directory]={quote(location, safe='')}"
+
+    def add_mcp_server(self, name: str, config: dict, *, location: str) -> None:
+        """Add (or REPLACE) an MCP server in ``location``'s runtime MCP set
         (``PUT /api/experimental/mcp/{name}``, body ``{"config": ...}``).
+
         The replace semantics are what makes the per-issue injection
         self-healing (drift/reinstall/restart correct at the next run); the
         config shapes live in :mod:`plan_approve_build.opencode.mcp_config`.
+        ``location`` (the worktree directory the agent session runs in) is
+        REQUIRED — the runtime registry is location-scoped (see
+        :meth:`_mcp_scoped`).
+
         Answers 204 — REGISTRATION, never availability: a fresh registration
         dials immediately, but replacing an EXISTING entry with an identical
         config leaves its connection state untouched (verified against
@@ -629,34 +649,63 @@ class OpenCodeClient:
         fresh dial without touching the registration).
         """
         self._request(
-            "PUT", f"/api/experimental/mcp/{quote(name, safe='')}",
+            "PUT",
+            self._mcp_scoped(f"/api/experimental/mcp/{quote(name, safe='')}", location),
             json={"config": config},
         )
 
-    def list_mcp_servers(self) -> Any:
-        """The server's MCP registry (``GET /api/mcp``) — the configured MCP
-        servers with their connection status (``connected`` / ``pending`` /
-        ``failed`` / ``needs_auth`` / ``disabled``), unwrapped from the API's
-        ``{location, data}`` envelope. The payload's inner shape varies by
-        OpenCode version (a listing or a name -> status mapping); presence
-        checks go through :func:`mcp_config._server_names`, which tolerates
-        both. The verification probe behind the injection failure contract,
-        and the readiness gate's poll (``mcp_config.pipeline_connection``)."""
-        return self._unwrap(self._request("GET", "/api/mcp"))
+    def list_mcp_servers(self, *, location: str) -> Any:
+        """The MCP registry FOR ``location`` (``GET /api/mcp``) — the
+        configured MCP servers with their connection status (``connected`` /
+        ``pending`` / ``failed`` / ``needs_auth`` / ``disabled``), unwrapped
+        from the API's ``{location, data}`` envelope. ``location`` (the
+        worktree directory) is REQUIRED — the registry is location-scoped (see
+        :meth:`_mcp_scoped`), so listing the server's default location says
+        NOTHING about what an issue's worktree sessions resolve.
 
-    def connect_mcp_server(self, name: str) -> None:
-        """Force the server's MCP client to (re-)dial a registered server
-        (``POST /api/experimental/mcp/{name}/connect`` — the route's presence
-        and behavior verified against opencode v2.6.7: the readiness gate's
-        revival lever. A ``failed`` entry is STICKY (no passive recovery, and
-        a same-config replace-PUT is a no-op — both verified live), while
-        ``/connect`` forces a fresh dial: it revives ``failed``/``disabled``
-        entries in under a second and is a safe no-op on an already
-        ``connected`` entry. No fallback by design: raises
-        :class:`OpenCodeError` like every route — a build without it degrades
-        to the gate's diagnosed timeout, never a silent proceed)."""
+        The payload's inner shape varies by OpenCode version (a listing or a
+        name -> status mapping); presence checks go through
+        :func:`mcp_config._server_names`, which tolerates both. The
+        verification probe behind the injection failure contract, and the
+        readiness gate's poll (``mcp_config.pipeline_connection``)."""
+        return self._unwrap(self._request("GET", self._mcp_scoped("/api/mcp", location)))
+
+    def connect_mcp_server(self, name: str, *, location: str) -> None:
+        """Force the server's MCP client to (re-)dial a registered server in
+        ``location`` (``POST /api/experimental/mcp/{name}/connect`` — the
+        route's presence and behavior verified against opencode v2.6.7: the
+        readiness gate's revival lever. A ``failed`` entry is STICKY (no
+        passive recovery, and a same-config replace-PUT is a no-op — both
+        verified live), while ``/connect`` forces a fresh dial: it revives
+        ``failed``/``disabled`` entries in under a second and is a safe no-op
+        on an already ``connected`` entry. ``location`` (the worktree
+        directory) is REQUIRED — the lever must re-dial the entry in the
+        location the session resolves (see :meth:`_mcp_scoped`).
+
+        No fallback by design: raises :class:`OpenCodeError` like every route —
+        a build without it degrades to the gate's diagnosed timeout, never a
+        silent proceed)."""
         self._request(
-            "POST", f"/api/experimental/mcp/{quote(name, safe='')}/connect"
+            "POST",
+            self._mcp_scoped(
+                f"/api/experimental/mcp/{quote(name, safe='')}/connect", location
+            ),
+        )
+
+    def remove_mcp_server(self, name: str, *, location: str) -> None:
+        """Remove the runtime MCP server entry in ``location`` (``DELETE
+        /api/experimental/mcp/{name}``) — stops the server and drops it from
+        that location's runtime set until restart.
+
+        ``location`` (the worktree directory) is REQUIRED — the runtime set is
+        location-scoped (see :meth:`_mcp_scoped`), so an unscoped remove would
+        target the server's default location, not the worktree being torn
+        down. Used by the worktree-teardown sweep
+        (:func:`plan_approve_build.nodes.agents.cleanup_worktrees`) so runtime
+        entries do not accumulate orphans per deleted worktree."""
+        self._request(
+            "DELETE",
+            self._mcp_scoped(f"/api/experimental/mcp/{quote(name, safe='')}", location),
         )
 
     # -- permissions -----------------------------------------------------------------

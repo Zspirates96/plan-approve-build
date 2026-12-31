@@ -115,10 +115,16 @@ pipeline MCP server — and the system now **guarantees the registration**: the
 backend injects the `pipeline` entry into the server at **every issue's
 provisioning** (`ensure_worktree` — the first run AND every retry, on the
 server that node's agent runs on) through the OpenCode MCP API
-(`PUT /api/experimental/mcp/pipeline`, replace semantics). Drift,
+(`PUT /api/experimental/mcp/pipeline`, replace semantics), SCOPED to the
+issue's worktree location (`?location[directory]=<worktree>` — the runtime
+MCP registry is per-LOCATION, and agent sessions resolve their worktree's,
+never the server's default: an unscoped injection lands where no session
+looks). Drift,
 reinstalls, `opencode serve` restarts, and token rotation self-heal at the
 next node with zero operator action — no manual per-server registration
-step, no drain before deploying. What REMAINS manual, once per stack:
+step, no drain before deploying. Worktree teardown sweeps the entries back
+out of the torn-down worktree's location (`DELETE /api/experimental/mcp/{name}`,
+best-effort hygiene — nothing else removes them). What REMAINS manual, once per stack:
 
 - **`PAB_MCP_URL`** in the pipeline's backend `.env` (§9): the address the
   OpenCode servers use to REACH the MCP host. Co-located stack →
@@ -193,7 +199,9 @@ Failure modes:
   the entry's connection attempt dies and the injection's **readiness
   gate** refuses to proceed — a 204 from the registry PUT proves the ENTRY
   landed, never that the OpenCode server is CONNECTED to the bus, so the
-  injector now polls `GET /api/mcp` until the entry reports `connected`
+  injector now polls the worktree location's registry
+  (`GET /api/mcp?location[directory]=…` — the gate must check where the
+  session resolves) until the entry reports `connected`
   (5s poll; each 30s window that ends without `connected` fires the
   revival lever — `POST /api/experimental/mcp/pipeline/connect` — at most
   twice, and every lever gets one full window of observation time: ~90s
@@ -201,7 +209,8 @@ Failure modes:
   created (and again immediately before every fresh session's create — the
   pre-creation re-assert, because a session's tool catalog is snapshotted
   at creation and never refreshes). Budget exhausted → the node fails
-  LOUDLY at provisioning with the observed status + the bus URL. Failing
+  LOUDLY at provisioning with the observed status + the bus URL + the
+  location checked. Failing
   early there replaces the old silent 2h `AgentSignalTimeout` a missing or
   dead registration used to cause. Injection fails but the entry is ALREADY
   connected: logged, the gate passes, the run proceeds. **Empirical notes
@@ -529,7 +538,9 @@ is the exception: `test_runtime_mcp_injection_live.py` boots the locally
 installed `opencode serve` binary and a real pipeline MCP app over its own
 ephemeral state (needs only the local OpenCode + codegraph binaries — it
 proves the runtime MCP injection end-to-end: connected statuses, the
-replacement converging, no duplicate entries). The gate:
+replacement converging, no duplicate entries, the incident-shape gate +
+`/connect` revival lever, and the LOCATION scoping — injection lands in the
+sessions' worktree location while the server's default stays clean). The gate:
 `PAB_LIVE=1` + both endpoints healthy (`PAB_LIVE_STACK_URL` default
 `http://127.0.0.1:2097`, `PAB_LIVE_MOCK_URL` default `http://127.0.0.1:4100`);
 without it every test here SKIPS. The dashboard modules do NOT skip when the
@@ -663,7 +674,8 @@ the testing server (provisioned local-only — the test agent fetches origin and
 checks the issue branch out itself); **every provisioning injects the agent
 toolchain** (the `pipeline` + `codegraph` MCP entries — §2/§3) **and indexes
 the fresh worktree with CodeGraph**; worktrees AND the branch are removed when
-an issue ends (done keeps the branch; cancel/failed delete it — the merged PR
+an issue ends (the teardown sweeps the worktree's runtime MCP entries too —
+§2; done keeps the branch; cancel/failed delete it — the merged PR
 is the record). The full lifecycle — repo resolution, branch naming/self-heal,
 worktree cleanup at every exit, the three permission tiers, the security
 posture — is in

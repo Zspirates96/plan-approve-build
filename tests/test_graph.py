@@ -28,6 +28,7 @@ from plan_approve_build.graph import build_graph
 from plan_approve_build.nodes.agents import (
     CODEGRAPH_INIT_TIMEOUT_SECS,
     _init_codegraph,
+    cleanup_worktrees,
     ensure_worktree,
     issue_branch_candidates,
     issue_branch_name,
@@ -3268,7 +3269,7 @@ def test_track_session_writes_the_store_at_creation():
     state = {"sessions": {}}
     _text, _outcome, updates = run_stage_agent(
         state, services, role="dev", stage_id="pr", prompt="push and open the PR",
-        thread_id="tid-track",
+        directory=_WORKTREE, thread_id="tid-track",
     )
     item = store.items.get((SESSIONS_NS + ("tid-track",), "pr"))
     assert item is not None
@@ -4098,6 +4099,7 @@ def test_agent_error_marker_bails_a_polling_wait():
             stage_id="plan",
             prompt="PLANNING stage: write the plan",
             kind="plan",
+            directory=_WORKTREE,
             thread_id="err-poll-1",
         )
     assert ei.value.message == "the recorded result is wrong"
@@ -4445,6 +4447,7 @@ def test_agent_stage_starts_fresh_once_the_tracking_is_cleared():
         stage_id="plan",
         prompt="PLANNING stage: round 1",
         retry_prompt="CONTINUE: the plan was sent back",
+        directory=_WORKTREE,
         thread_id="tid-stale",
         run_id="run-NEW",
     )
@@ -4517,6 +4520,7 @@ def test_agent_stage_falls_back_to_a_fresh_session_when_adopting_a_dead_one():
         stage_id="plan",
         prompt="PLANNING stage: write the plan",
         retry_prompt="CONTINUE: the plan was sent back",
+        directory=_WORKTREE,
         thread_id="tid-adopt-dead",
     )
     session_id = updates["sessions"]["plan"]
@@ -4551,6 +4555,7 @@ def test_agent_stage_recreates_an_adopted_session_on_a_model_change():
         prompt="PLANNING stage: write the plan",
         retry_prompt="CONTINUE: the plan was sent back",
         model="anthropic/claude-sonnet-4-5",
+        directory=_WORKTREE,
         thread_id="tid-adopt-model",
     )
     new_session = updates["sessions"]["plan"]
@@ -4589,6 +4594,7 @@ def test_agent_stage_recovers_a_session_gone_from_the_server():
         role="dev",
         stage_id="plan",
         prompt="PLANNING stage: write the plan",
+        directory=_WORKTREE,
         thread_id="tid-gone",
         run_id="run-1",
     )
@@ -5257,6 +5263,10 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
     )
     assert "{env:" not in json.dumps(bodies["pipeline"])
     assert bodies["codegraph"]["codemode"] is False
+    # The injection is SCOPED to the worktree's location (the runtime MCP
+    # registry is location-scoped — an unscoped PUT lands in the server's
+    # DEFAULT location, invisible to every session that resolves there).
+    assert {p["location"] for p in mock.mcp_puts} == {updates["worktree"]}
     # The CodeGraph init ran in the fresh worktree (the worktree API path).
     inits = _init_commands(mock)
     assert len(inits) == 1
@@ -5280,6 +5290,9 @@ def test_ensure_worktree_injects_on_the_test_server(monkeypatch):
     )
     assert updates["test_worktree"]
     assert [p["name"] for p in mock.mcp_puts] == ["pipeline", "codegraph"]
+    # Scoped to the TEST worktree's location (not the dev one, not the
+    # server's default) — each role's injection targets its own worktree.
+    assert {p["location"] for p in mock.mcp_puts} == {updates["test_worktree"]}
     assert "PUT mock-test/api/experimental/mcp/pipeline" in mock.requests
     assert "PUT mock-test/api/experimental/mcp/codegraph" in mock.requests
     inits = _init_commands(mock)
@@ -5441,11 +5454,18 @@ def test_ensure_worktree_without_services_raises_even_when_set_up():
 
 _URL = "http://pab-host:2027/mcp"
 _TOKEN = "stack-bearer-token"
+# The location (worktree directory) the agent session runs in — every MCP
+# operation is scoped to it (the runtime registry is location-scoped, so an
+# unscoped one lands where no session resolves it). Tests pass it to
+# run_stage_agent / _ensure exactly as the production nodes pass their
+# issue's worktree.
+_WORKTREE = "C:\\repos\\work\\issue-demo"
 
 
 def _ensure(client: Any, **kwargs: Any) -> str:
-    """ensure_mcp_servers with the happy pair pre-filled (tests override)."""
-    opts: dict[str, Any] = {"url": _URL, "token": _TOKEN}
+    """ensure_mcp_servers with the happy pair + location pre-filled (tests
+    override)."""
+    opts: dict[str, Any] = {"url": _URL, "token": _TOKEN, "location": _WORKTREE}
     opts.update(kwargs)
     return ensure_mcp_servers(client, **opts)
 
@@ -5517,6 +5537,13 @@ class _FakeClient:
     ):
         self.puts: list[tuple[str, dict]] = []
         self.connects: list[str] = []
+        # Location scoping: every MCP op carries the worktree directory. The
+        # parallel recorders let a test pin that the injection / gate / lever
+        # targeted the RIGHT location (the bug this prevents: an op scoped to
+        # the server's default location instead of the session's worktree).
+        self.put_locations: list[tuple[str, str]] = []
+        self.connect_locations: list[tuple[str, str]] = []
+        self.list_locations: list[str] = []
         self.fail = set(fail)
         self.listing = listing  # None -> derived from the successful puts
         self.list_error = list_error
@@ -5527,18 +5554,21 @@ class _FakeClient:
         # repeats once the script runs out (the gate's terminal state).
         self.list_script = list(list_script) if list_script is not None else None
 
-    def add_mcp_server(self, name: str, config: dict) -> None:
+    def add_mcp_server(self, name: str, config: dict, *, location: str) -> None:
         self.puts.append((name, config))
+        self.put_locations.append((name, location))
         if name in self.fail:
             raise OpenCodeError(500, "mcp add failed (fake)")
 
-    def connect_mcp_server(self, name: str) -> None:
+    def connect_mcp_server(self, name: str, *, location: str) -> None:
         self.connects.append(name)
+        self.connect_locations.append((name, location))
         if self.connect_error is not None:
             raise self.connect_error
 
-    def list_mcp_servers(self) -> Any:
+    def list_mcp_servers(self, *, location: str) -> Any:
         self.list_calls += 1
+        self.list_locations.append(location)
         if self.list_error is not None:
             raise self.list_error
         if self.list_script is not None:
@@ -5553,7 +5583,9 @@ class _FakeClient:
 def test_happy_path_is_two_puts_and_one_gate_read():
     """The happy shape: exactly two PUTs and ONE registry read — the
     readiness gate (registered is not available) ends at once when the entry
-    already reports ``connected``."""
+    already reports ``connected``. Every op is SCOPED to the worktree
+    location (the runtime registry is location-scoped — an op against the
+    server's default location lands where no session resolves it)."""
     client = _FakeClient()
     outcome = _ensure(client)
     assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
@@ -5564,6 +5596,29 @@ def test_happy_path_is_two_puts_and_one_gate_read():
     assert bodies[PIPELINE_SERVER]["headers"]["Authorization"] == f"Bearer {_TOKEN}"
     assert bodies[CODEGRAPH_SERVER] == codegraph_config()
     assert PIPELINE_SERVER in outcome and CODEGRAPH_SERVER in outcome
+    # The location scoping: BOTH PUTs and the gate's read targeted the
+    # worktree directory — never the server's default (the
+    # pipeline-blind-session bug).
+    assert client.put_locations == [
+        (PIPELINE_SERVER, _WORKTREE),
+        (CODEGRAPH_SERVER, _WORKTREE),
+    ]
+    assert client.list_locations == [_WORKTREE]
+
+
+@pytest.mark.parametrize("location", [None, "", "   "])
+def test_location_unset_fails_loudly_before_any_put(location):
+    """Empty/missing ``location`` -> LOUD failure (RuntimeError) before ANY
+    PUT: the runtime MCP registry is LOCATION-scoped — an injection without
+    the worktree directory lands where no agent session resolves it (the
+    exact bug that hid ``pipeline`` from every session), so the caller's
+    contract violation fails here instead of provisioning a blind stack."""
+    client = _FakeClient()
+    with pytest.raises(RuntimeError) as excinfo:
+        ensure_mcp_servers(client, url=_URL, token=_TOKEN, location=location)
+    message = str(excinfo.value)
+    assert "location" in message
+    assert client.puts == []
 
 
 @pytest.mark.parametrize("url", [None, "", "   "])
@@ -5597,7 +5652,7 @@ def test_token_unset_fails_loudly_before_any_put(token):
 def test_both_unset_names_both_in_the_failure():
     client = _FakeClient()
     with pytest.raises(RuntimeError) as excinfo:
-        ensure_mcp_servers(client, url=None, token=None)
+        ensure_mcp_servers(client, url=None, token=None, location=_WORKTREE)
     message = str(excinfo.value)
     assert "PAB_MCP_URL" in message and "MCP_AUTH_TOKEN" in message
     assert client.puts == []
@@ -5608,7 +5663,7 @@ def test_invalid_url_fails_loudly():
     loud, actionable error (not a confusing downstream failure)."""
     client = _FakeClient()
     with pytest.raises(RuntimeError, match="http"):
-        ensure_mcp_servers(client, url="ftp://pab-host/mcp", token=_TOKEN)
+        ensure_mcp_servers(client, url="ftp://pab-host/mcp", token=_TOKEN, location=_WORKTREE)
     assert client.puts == []
 
 
@@ -5854,7 +5909,7 @@ def test_channel_monitor_pre_creation_reassert_injects_before_the_session():
     services, mock, _gh = _monitor_services()
     _text, _payload, updates = run_stage_agent(
         {"sessions": {}}, services, role="dev", stage_id="implement",
-        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-preassert",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-preassert",
     )
     # The injection landed (pipeline + codegraph) and the gate read the
     # registry at least once; the session was created against it.
@@ -5878,7 +5933,7 @@ def test_channel_monitor_nudges_an_idle_agent_on_a_healthy_bus():
 
     text, _payload, updates = run_stage_agent(
         {"sessions": {}}, services, role="dev", stage_id="implement",
-        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-nudge",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-nudge",
     )
     # Exactly one nudge, naming the implement stage's submit tool.
     assert len(mock.nudges) == 1
@@ -5909,7 +5964,7 @@ def test_channel_monitor_replaces_a_session_whose_bus_died():
 
     _text, _payload, updates = run_stage_agent(
         {"sessions": {}}, services, role="dev", stage_id="implement",
-        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-restart",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-restart",
     )
     new_sid = updates["sessions"]["implement"]
     # The old session was deleted (only the replacement remains) and the
@@ -5968,7 +6023,7 @@ def test_registry_sweep_blip_never_breaks_the_replacement():
 
     _text, _payload, updates = run_stage_agent(
         {"sessions": {}}, services, role="dev", stage_id="implement",
-        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-sweep-blip",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-sweep-blip",
     )
     new_sid = updates["sessions"]["implement"]
     # The sweep was attempted against the registry namespace exactly once
@@ -5991,7 +6046,7 @@ def test_channel_monitor_active_session_is_left_alone():
     with pytest.raises(AgentSignalTimeout) as excinfo:
         run_stage_agent(
             {"sessions": {}}, services, role="dev", stage_id="implement",
-            prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-active",
+            prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-active",
         )
     assert mock.nudges == []
     message = str(excinfo.value)
@@ -6011,7 +6066,7 @@ def test_channel_monitor_timeout_message_carries_the_nudge_count():
     with pytest.raises(AgentSignalTimeout) as excinfo:
         run_stage_agent(
             {"sessions": {}}, services, role="dev", stage_id="implement",
-            prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-timeout",
+            prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-timeout",
         )
     message = str(excinfo.value)
     assert mock.nudges  # the monitor did act
@@ -6035,7 +6090,7 @@ def test_channel_monitor_timeout_message_carries_the_restart_count():
     with pytest.raises(AgentSignalTimeout) as excinfo:
         run_stage_agent(
             {"sessions": {}}, services, role="dev", stage_id="implement",
-            prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-restart-timeout",
+            prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-restart-timeout",
         )
     message = str(excinfo.value)
     assert re.search(r"restarted the session \d+x", message), message
@@ -6070,9 +6125,19 @@ def _recording_client(seen: dict, payload: Any, status: int = 204) -> OpenCodeCl
 def test_add_mcp_server_puts_the_config_envelope_with_basic_auth():
     seen: dict = {}
     client = _recording_client(seen, None)
-    assert client.add_mcp_server(PIPELINE_SERVER, pipeline_config(_URL, _TOKEN)) is None
+    assert (
+        client.add_mcp_server(
+            PIPELINE_SERVER, pipeline_config(_URL, _TOKEN), location=_WORKTREE
+        )
+        is None
+    )
     assert seen["method"] == "PUT"
-    assert seen["raw_path"] == b"/api/experimental/mcp/pipeline"
+    # The route carries the MANDATORY location scope (deepObject
+    # ``location[directory]``) — the entry lands in the worktree's runtime
+    # set, never the server's default (the bug this prevents).
+    route, _, scope = seen["raw_path"].partition(b"?")
+    assert route == b"/api/experimental/mcp/pipeline"
+    assert scope.startswith(b"location[directory]=")
     assert seen["body"] == {"config": pipeline_config(_URL, _TOKEN)}
     expected = "Basic " + base64.b64encode(b"opencode:pw").decode()
     assert seen["auth"] == expected
@@ -6083,8 +6148,10 @@ def test_add_mcp_server_url_encodes_the_name():
     (a server name with a space must not break the route)."""
     seen: dict = {}
     client = _recording_client(seen, None)
-    client.add_mcp_server("my server", {"type": "remote", "url": _URL})
-    assert seen["raw_path"] == b"/api/experimental/mcp/my%20server"
+    client.add_mcp_server(
+        "my server", {"type": "remote", "url": _URL}, location=_WORKTREE
+    )
+    assert seen["raw_path"].partition(b"?")[0] == b"/api/experimental/mcp/my%20server"
 
 
 def test_connect_mcp_server_posts_the_connect_route():
@@ -6094,9 +6161,26 @@ def test_connect_mcp_server_posts_the_connect_route():
     the name rides the path percent-encoded like every other path param."""
     seen: dict = {}
     client = _recording_client(seen, None)
-    assert client.connect_mcp_server("pipeline") is None
+    assert client.connect_mcp_server("pipeline", location=_WORKTREE) is None
     assert seen["method"] == "POST"
-    assert seen["raw_path"] == b"/api/experimental/mcp/pipeline/connect"
+    assert (
+        seen["raw_path"].partition(b"?")[0]
+        == b"/api/experimental/mcp/pipeline/connect"
+    )
+
+
+def test_remove_mcp_server_deletes_at_the_location():
+    """The worktree-teardown sweep's route: DELETE /api/experimental/mcp/{name}
+    with the SAME mandatory location scope as add/connect — the delete must
+    hit the torn-down worktree's runtime set, not the server's default (an
+    unscoped delete would leave the worktree's entries orphaned)."""
+    seen: dict = {}
+    client = _recording_client(seen, None)
+    assert client.remove_mcp_server(PIPELINE_SERVER, location=_WORKTREE) is None
+    assert seen["method"] == "DELETE"
+    route, _, scope = seen["raw_path"].partition(b"?")
+    assert route == b"/api/experimental/mcp/pipeline"
+    assert scope.startswith(b"location[directory]=")
 
 
 def test_list_mcp_servers_unwraps_the_location_data_envelope():
@@ -6116,7 +6200,7 @@ def test_list_mcp_servers_unwraps_the_location_data_envelope():
     client = OpenCodeClient(
         "http://mock-server", "pw", transport=httpx.MockTransport(handler)
     )
-    listing = client.list_mcp_servers()
+    listing = client.list_mcp_servers(location=_WORKTREE)
     assert seen["method"] == "GET"
     assert seen["path"] == "/api/mcp"
     assert listing == [{"name": PIPELINE_SERVER, "status": {"status": "connected"}}]
@@ -6126,7 +6210,7 @@ def test_list_mcp_servers_raises_on_non_2xx():
     seen: dict = {}
     client = _recording_client(seen, {"message": "boom"}, status=500)
     with pytest.raises(OpenCodeError) as excinfo:
-        client.list_mcp_servers()
+        client.list_mcp_servers(location=_WORKTREE)
     assert excinfo.value.status == 500
 
 
@@ -6411,11 +6495,41 @@ def test_done_deletes_dev_and_test_worktrees():
     assert test_wt in mock.removed_worktrees
     assert result["worktree"] is None
     assert result["test_worktree"] is None
+    # The teardown sweep: each torn-down worktree's runtime MCP entries (the
+    # injection's pipeline + codegraph) were removed AT its location —
+    # hygiene: nothing else removes them, so a torn-down worktree would
+    # otherwise orphan its location-scoped runtime set forever.
+    removes = {(r["name"], r["location"]) for r in mock.mcp_removes}
+    assert (PIPELINE_SERVER, dev_wt) in removes
+    assert (CODEGRAPH_SERVER, dev_wt) in removes
+    assert (PIPELINE_SERVER, test_wt) in removes
+    assert (CODEGRAPH_SERVER, test_wt) in removes
     # The branch is RETAINED (done never deletes it).
     assert branch not in mock.removed_branches
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
     assert done_events[-1]["delta"]["worktrees"] == "removed dev + test"
     assert "branches" not in done_events[-1]["delta"]
+
+
+def test_worktree_teardown_sweep_is_best_effort():
+    """The sweep is HYGIENE, never a gate on the teardown: a refused delete
+    (server down, entry already gone, a build without the route) never
+    breaks the terminal transition — the worktree still goes, the field
+    clears, the outcome reports the removal as usual. (An orphan left
+    behind is harmless too: it is location-scoped to a directory no live
+    session resolves, and the next issue's re-injection heals a
+    swept-but-present worktree.)"""
+    services, mock, gh = mock_services()
+    mock.fail_mcp_removes_remaining = 99  # every DELETE answers 500
+    state = {"repo": "demo", "worktree": "/wt/dev", "test_worktree": None}
+    updates, outcome = cleanup_worktrees(services, state)
+    # The refused hygiene deletes changed NOTHING about the teardown.
+    assert updates == {"worktree": None}
+    assert outcome == "removed dev"
+    assert "/wt/dev" in mock.removed_worktrees
+    # The deletes were attempted (the knob drained) but never recorded.
+    assert mock.fail_mcp_removes_remaining == 97  # two attempts, both 500
+    assert mock.mcp_removes == []
 
 
 def test_done_deletes_shell_worktree():
@@ -6766,6 +6880,7 @@ def test_run_stage_agent_registers_the_session_before_sending():
         stage_id="plan",
         prompt="PLANNING stage: write the plan",
         kind="plan",
+        directory=_WORKTREE,
         thread_id="tid-reg",
     )
     sid = updates["sessions"]["plan"]
@@ -6796,6 +6911,7 @@ def test_run_stage_agent_clears_a_stale_signal_before_sending():
         stage_id="plan",
         prompt="PLANNING stage: write the plan",
         kind="plan",
+        directory=_WORKTREE,
         thread_id="tid-stale-sig",
     )
     assert text != "STALE-REPORT"
@@ -6837,6 +6953,7 @@ def test_run_stage_agent_raises_on_an_error_signal():
             stage_id="plan",
             prompt="PLANNING stage: write the plan",
             kind="plan",
+            directory=_WORKTREE,
             thread_id="tid-err",
         )
     assert ei.value.message == "the repo is unreachable"
@@ -6889,6 +7006,7 @@ def test_run_stage_agent_times_out_without_a_signal():
             stage_id="plan",
             prompt="PLANNING stage: write the plan",
             kind="plan",
+            directory=_WORKTREE,
             thread_id="tid-silent",
         )
     assert "did not report" in str(ei.value)

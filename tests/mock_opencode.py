@@ -31,17 +31,22 @@ agent is needed. Script the behavior via the hooks:
   ``mock-dev`` / ``mock-test`` / ``mock-production``);
 - ``mock.mcp_servers`` (+ ``mock.mcp_puts``, ``mock.fail_mcp_puts_remaining``,
   ``mock.mcp_statuses``) — the runtime MCP injection routes:
-  ``PUT /api/experimental/mcp/{server}`` records the (name, config) in
-  ``mcp_puts`` and registers it in ``mcp_servers`` (204; the next
-  ``fail_mcp_puts_remaining`` PUTs answer 500 — the injection failure
-  contract); ``GET /api/mcp`` answers the real API's envelope
-  (``{location, data: [{name, status: {status}}]}``) from the registry —
-  every registered server reports ``connected`` unless ``mcp_statuses``
-  overrides it by name; ``mock.mcp_reads`` counts the reads and
-  ``mock.mcp_status_callable`` scripts the pipeline status PER read (the
+  ``PUT /api/experimental/mcp/{server}`` records the (name, config, location)
+  in ``mcp_puts`` (the location from the query's ``location[directory]`` —
+  the runtime registry is LOCATION-scoped) and registers it in
+  ``mcp_servers`` (204; the next ``fail_mcp_puts_remaining`` PUTs answer 500
+  — the injection failure contract); ``GET /api/mcp`` answers the real API's
+  envelope (``{location, data: [{name, status: {status}}]}``) from the
+  registry — every registered server reports ``connected`` unless
+  ``mcp_statuses`` overrides it by name; ``mock.mcp_reads`` counts the reads
+  and ``mock.mcp_status_callable`` scripts the pipeline status PER read (the
   channel monitor's incident shapes); ``POST
   /api/experimental/mcp/{server}/connect`` (the gate's revival lever) records
-  into ``mock.mcp_connects`` and answers 204;
+  into ``mock.mcp_connects`` and answers 204; ``DELETE
+  /api/experimental/mcp/{server}`` (the worktree-teardown sweep) records
+  (name, location) into ``mock.mcp_removes`` and answers 204 (the next
+  ``fail_mcp_removes_remaining`` DELETEs answer 500 — the sweep is
+  best-effort by contract, the failure tests prove the teardown survives);
 - ``mock.nudges`` / ``mock.silent_prompts_remaining`` /
   ``mock.nudge_reports_after`` / ``mock.all_sessions_running`` — the in-wait
   channel monitor's scripting (nodes/agents.py:_ChannelMonitor): the nudge
@@ -164,10 +169,19 @@ class MockOpenCode:
         # The registry the ``PUT /api/experimental/mcp/{server}`` calls build
         # (name -> config body); ``GET /api/mcp`` reports it.
         self.mcp_servers: dict[str, dict] = {}
-        # Every mcp PUT recorded, in order: {"name": ..., "config": ...}.
+        # Every mcp PUT recorded, in order: {"name": ..., "config": ...,
+        # "location": ...} — the location from the query's
+        # location[directory] (the runtime registry is LOCATION-scoped: the
+        # entry must land where the issue's sessions resolve it).
         self.mcp_puts: list[dict] = []
         # Next N mcp PUTs answer 500 (the injection failure-contract tests).
         self.fail_mcp_puts_remaining = 0
+        # Every mcp DELETE recorded, in order: {"name": ..., "location": ...}
+        # (the worktree-teardown sweep, cleanup_worktrees).
+        self.mcp_removes: list[dict] = []
+        # Next N mcp DELETEs answer 500 (the sweep's best-effort contract:
+        # the teardown survives a refused hygiene delete).
+        self.fail_mcp_removes_remaining = 0
         # Optional name -> status override for ``GET /api/mcp`` (e.g.
         # {"pipeline": "failed"}); unset -> every registered server reports
         # "connected" (the real API lists an injected entry even when its
@@ -832,8 +846,33 @@ class MockOpenCode:
                 return self._json({"message": "mcp add failed (mock failure)"}, 500)
             name = m.group(1)
             config = body.get("config")
-            self.mcp_puts.append({"name": name, "config": config})
+            # The location the entry lands in (the query's location[directory]
+            # — the runtime registry is location-scoped): the injection's
+            # scoping is asserted against this (the pipeline-blind-session
+            # bug: an unscoped PUT lands in the server's DEFAULT location,
+            # invisible to every session).
+            self.mcp_puts.append(
+                {
+                    "name": name,
+                    "config": config,
+                    "location": request.url.params.get("location[directory]"),
+                }
+            )
             self.mcp_servers[name] = config if isinstance(config, dict) else {}
+            return self._json(None, 204)
+        if m and method == "DELETE":
+            # The worktree-teardown sweep (cleanup_worktrees) removes the
+            # runtime entry AT the location it was injected into (the query's
+            # location[directory]) — an unscoped delete would hit the server's
+            # default location, not the worktree being torn down.
+            name = m.group(1)
+            if self.fail_mcp_removes_remaining > 0:
+                self.fail_mcp_removes_remaining -= 1
+                return self._json({"message": "mcp remove failed (mock failure)"}, 500)
+            self.mcp_removes.append(
+                {"name": name, "location": request.url.params.get("location[directory]")}
+            )
+            self.mcp_servers.pop(name, None)
             return self._json(None, 204)
         m_conn = re.fullmatch(r"/api/experimental/mcp/([^/]+)/connect", path)
         if m_conn and method == "POST":
