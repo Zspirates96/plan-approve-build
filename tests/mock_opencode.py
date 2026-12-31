@@ -37,7 +37,18 @@ agent is needed. Script the behavior via the hooks:
   contract); ``GET /api/mcp`` answers the real API's envelope
   (``{location, data: [{name, status: {status}}]}``) from the registry —
   every registered server reports ``connected`` unless ``mcp_statuses``
-  overrides it by name;
+  overrides it by name; ``mock.mcp_reads`` counts the reads and
+  ``mock.mcp_status_callable`` scripts the pipeline status PER read (the
+  channel monitor's incident shapes); ``POST
+  /api/experimental/mcp/{server}/connect`` (the gate's revival lever) records
+  into ``mock.mcp_connects`` and answers 204;
+- ``mock.nudges`` / ``mock.silent_prompts_remaining`` /
+  ``mock.nudge_reports_after`` / ``mock.all_sessions_running`` — the in-wait
+  channel monitor's scripting (nodes/agents.py:_ChannelMonitor): the nudge
+  prompts the monitor sent (marker-prefixed, NEVER converted into a stage
+  report unless the scripted agent complies late); prompts answered WITHOUT
+  reporting (the idle-without-a-report shape); the late-compliance count;
+  reporting every session as running (the active-shape degradation);
 - ``mock.models`` (+ ``mock.set_models(...)``) — the REGISTERED models
   ``GET /api/model`` lists (the Settings page's checkbox source via the
   dashboard proxy; empty by default, tests script the curated set);
@@ -69,6 +80,7 @@ from typing import Any
 import httpx
 
 from plan_approve_build.mcp_signals import complete_payload, event_channel, poke_message
+from plan_approve_build.nodes.prompts import NUDGE_MARKER
 
 
 class MockOpenCode:
@@ -162,6 +174,36 @@ class MockOpenCode:
         # binary/url is broken — the STATUS carries the failure, the entry
         # stays, and the PUT itself still answered 204).
         self.mcp_statuses: dict[str, str] | None = None
+        # -- in-wait channel monitor (nodes/agents.py:_ChannelMonitor) --------
+        # The pipeline MCP status a callable reports for ``GET /api/mcp`` —
+        # called on EVERY registry read, so a test scripts the mid-wait death
+        # (healthy at injection, ``"failed"`` when the monitor ticks) by
+        # counting reads or flipping on a prompt. ``None`` -> the static
+        # ``mcp_statuses``/derived status applies (the default: connected).
+        self.mcp_status_callable = None
+        # Every ``GET /api/mcp`` handled, in order — the read-count the
+        # incident-shape scripts key on.
+        self.mcp_reads = 0
+        # Every ``POST /api/experimental/mcp/{name}/connect`` (the gate's
+        # revival lever), in order — the lever assertions read this.
+        self.mcp_connects: list[str] = []
+        # Nudge prompts the monitor sent (the marker-prefixed corrective
+        # prompt text), in order — the nudge assertions read this.
+        self.nudges: list[str] = []
+        # Prompts the mocked agent answers WITHOUT reporting (the reply skips
+        # the signal bus): the "idle without a report" shape the monitor acts
+        # on. A count of PROMPTS consumed (the next prompt reports again) —
+        # 0 = every prompt reports (the default).
+        self.silent_prompts_remaining = 0
+        # The nudge reply goes through the signal bus only after this many
+        # nudges (the agent "complies" late): None -> a nudge NEVER reports
+        # (the default — the deadline bounds the loop); N -> the Nth nudge's
+        # reply is the stage's report.
+        self.nudge_reports_after: int | None = None
+        # Report EVERY session as running for ``GET /api/session/active`` (the
+        # monitor's active check then never sees the idle shape — the
+        # agent-alive degradation). Overrides ``running_sessions``.
+        self.all_sessions_running = False
         # -- auto-model probe scripting (the resolver's two probes) ----------
         # Scripted "provider/id" strings whose availability probe (the
         # generate/text one-shot) must FAIL — "temporarily unavailable"
@@ -478,13 +520,13 @@ class MockOpenCode:
         # /api/session/{id} GET route below — "active" would otherwise be
         # captured as a session id and answer 404.
         if method == "GET" and path == "/api/session/active":
+            running = (
+                set(self.sessions)
+                if self.all_sessions_running
+                else set(self.running_sessions)
+            )
             return self._json(
-                {
-                    "data": {
-                        sid: {"type": "running"}
-                        for sid in sorted(self.running_sessions)
-                    }
-                }
+                {"data": {sid: {"type": "running"} for sid in sorted(running)}}
             )
         m = re.fullmatch(r"/api/session/([^/]+)", path)
         if m and method == "GET":
@@ -520,13 +562,43 @@ class MockOpenCode:
                 raise RuntimeError("agent exploded (mock failure)")
             text = body.get("text", "")
             sess["prompts"].append(text)
-            response = self.respond(text, sid) if self.respond else self.default_respond(text, sid)
-            sess["responses"].append(response)
-            # The mocked agent "reports through MCP": the signal bus converts
-            # the reply into the stage's signal item (a no-op for sessions the
-            # pipeline never registered — stray agents cannot signal).
-            if self.on_prompt is not None:
-                self.on_prompt(sid, response)
+            if text.startswith(NUDGE_MARKER):
+                # The channel monitor's corrective nudge — recorded, answered,
+                # and NEVER converted into a stage report unless the scripted
+                # agent complies late (``nudge_reports_after``): a nudge reply
+                # IS the agent finally calling its submit tool, not a second
+                # prompt's verdict. The silence script never consumes on a
+                # nudge — it is corrective, not stage work.
+                self.nudges.append(text)
+                response = (
+                    self.respond(text, sid)
+                    if self.respond
+                    else "Re-reporting now."
+                )
+                sess["responses"].append(response)
+                if (
+                    self.nudge_reports_after is not None
+                    and len(self.nudges) >= self.nudge_reports_after
+                    and self.on_prompt is not None
+                ):
+                    self.on_prompt(sid, response)
+            else:
+                response = (
+                    self.respond(text, sid)
+                    if self.respond
+                    else self.default_respond(text, sid)
+                )
+                sess["responses"].append(response)
+                # The mocked agent "reports through MCP": the signal bus converts
+                # the reply into the stage's signal item (a no-op for sessions the
+                # pipeline never registered — stray agents cannot signal). The
+                # silence script (``silent_prompts_remaining``) models the agent
+                # that WORKS without reporting — the shape the channel monitor
+                # acts on (nudge on a healthy bus, replace on a dead one).
+                if self.silent_prompts_remaining > 0:
+                    self.silent_prompts_remaining -= 1
+                elif self.on_prompt is not None:
+                    self.on_prompt(sid, response)
             message = {
                 "id": message_id,
                 "session": sid,
@@ -763,12 +835,25 @@ class MockOpenCode:
             self.mcp_puts.append({"name": name, "config": config})
             self.mcp_servers[name] = config if isinstance(config, dict) else {}
             return self._json(None, 204)
+        m_conn = re.fullmatch(r"/api/experimental/mcp/([^/]+)/connect", path)
+        if m_conn and method == "POST":
+            # The gate's revival lever: recorded, answered 204 like the real
+            # route. The scripted statuses decide convergence (the real
+            # /connect forces a fresh dial; the test's ``mcp_status_callable``
+            # scripts what the re-dial finds).
+            self.mcp_connects.append(m_conn.group(1))
+            return self._json(None, 204)
         if method == "GET" and path == "/api/mcp":
+            self.mcp_reads += 1
             data = []
             for name in self.mcp_servers:
                 status = "connected"
                 if self.mcp_statuses and name in self.mcp_statuses:
                     status = self.mcp_statuses[name]
+                if name == "pipeline" and self.mcp_status_callable is not None:
+                    hooked = self.mcp_status_callable()
+                    if hooked:
+                        status = hooked
                 data.append({"name": name, "status": {"status": status}})
             return self._json(
                 {"location": {"directory": self.project_dir}, "data": data}

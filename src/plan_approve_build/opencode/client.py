@@ -617,11 +617,16 @@ class OpenCodeClient:
 
     def add_mcp_server(self, name: str, config: dict) -> None:
         """Add (or REPLACE) an MCP server at runtime
-        (``PUT /api/experimental/mcp/{name}``, body ``{"config": ...}``) —
-        the server connects it immediately. The replace semantics are what
-        makes the per-issue injection self-healing (drift/reinstall/restart
-        correct at the next run); the config shapes live in
-        :mod:`plan_approve_build.opencode.mcp_config`. Answers 204.
+        (``PUT /api/experimental/mcp/{name}``, body ``{"config": ...}``).
+        The replace semantics are what makes the per-issue injection
+        self-healing (drift/reinstall/restart correct at the next run); the
+        config shapes live in :mod:`plan_approve_build.opencode.mcp_config`.
+        Answers 204 — REGISTRATION, never availability: a fresh registration
+        dials immediately, but replacing an EXISTING entry with an identical
+        config leaves its connection state untouched (verified against
+        opencode v2.6.7: a ``failed`` entry stays failed — the readiness
+        gate's revival lever is :meth:`connect_mcp_server`, which forces a
+        fresh dial without touching the registration).
         """
         self._request(
             "PUT", f"/api/experimental/mcp/{quote(name, safe='')}",
@@ -635,8 +640,24 @@ class OpenCodeClient:
         ``{location, data}`` envelope. The payload's inner shape varies by
         OpenCode version (a listing or a name -> status mapping); presence
         checks go through :func:`mcp_config._server_names`, which tolerates
-        both. The verification probe behind the injection failure contract."""
+        both. The verification probe behind the injection failure contract,
+        and the readiness gate's poll (``mcp_config.pipeline_connection``)."""
         return self._unwrap(self._request("GET", "/api/mcp"))
+
+    def connect_mcp_server(self, name: str) -> None:
+        """Force the server's MCP client to (re-)dial a registered server
+        (``POST /api/experimental/mcp/{name}/connect`` — the route's presence
+        and behavior verified against opencode v2.6.7: the readiness gate's
+        revival lever. A ``failed`` entry is STICKY (no passive recovery, and
+        a same-config replace-PUT is a no-op — both verified live), while
+        ``/connect`` forces a fresh dial: it revives ``failed``/``disabled``
+        entries in under a second and is a safe no-op on an already
+        ``connected`` entry. No fallback by design: raises
+        :class:`OpenCodeError` like every route — a build without it degrades
+        to the gate's diagnosed timeout, never a silent proceed)."""
+        self._request(
+            "POST", f"/api/experimental/mcp/{quote(name, safe='')}/connect"
+        )
 
     # -- permissions -----------------------------------------------------------------
 

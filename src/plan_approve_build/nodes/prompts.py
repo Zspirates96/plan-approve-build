@@ -270,6 +270,64 @@ CONTINUE = """You are being re-run: {reason}.
 {injected_section}
 Resume the briefed task and finish with your stage's `pipeline` MCP tool."""
 
+# -- the in-wait channel monitor's prompts (nodes/agents.py:_ChannelMonitor) --
+# The monitor watches a waiting stage's session: IDLE without a report on
+# file is the shape it acts on. Healthy channel -> the agent simply did not
+# call its tool: :func:`nudge_prompt` is the corrective (a NEW message — never
+# a re-send of the stage prompt: the resumed session keeps its context and the
+# crash-recovery "never send twice" contract stays untouched). DEAD channel ->
+# no nudge can land (the tool calls cannot reach the server); the session is
+# REPLACED and the fresh one gets the full brief under :data:`RECYCLE_NOTE`.
+# The marker line is STABLE — the test mock keys its signal-bus skip on it (a
+# nudge reply is corrective, never a stage report).
+NUDGE_MARKER = "PIPELINE-STAGE-NUDGE"
+
+# The stage kinds' reporting tools (the prompts above name them per kind —
+# the nudge names the SAME tool, so the corrective points at what the brief
+# already requires).
+_STAGE_TOOLS = {
+    "plan": "pipeline_plan_submit",
+    "implement": "pipeline_implement_submit",
+    "review": "pipeline_review_submit",
+    "test": "pipeline_test_submit",
+    "pr": "pipeline_pr_submit",
+}
+
+
+def nudge_prompt(kind: str | None) -> str:
+    """The short corrective nudge: the stage session sits idle without a
+    report and the pipeline MCP is connected — the tools are there, the agent
+    just has to call one."""
+    tool = _STAGE_TOOLS.get((kind or "").strip().lower())
+    tool_text = (
+        f"`{tool}`"
+        if tool
+        else "your stage's `pipeline` MCP submit tool (named in your brief)"
+    )
+    return (
+        f"{NUDGE_MARKER} — you went idle without reporting this stage.\n\n"
+        f"Your stage result IS the report: call {tool_text} now with the "
+        f"final output (or `report_error` — `pipeline_report_error` — if you "
+        f"cannot complete). Do not end your turn without reporting."
+    )
+
+
+# The note a RECYCLED session's fresh prompt carries on TOP of the full stage
+# brief: the session replacing one the reporting-channel outage killed. The
+# worktree survives the replacement — the note is what keeps the fresh agent
+# from duplicating (or mistakenly "discovering") the interrupted attempt's
+# work, in the same tagged-section shape the feedback rides in.
+RECYCLE_NOTE = """<recycle-note>
+A previous attempt at this stage was interrupted by a reporting-channel outage, and its session was replaced by yours. That attempt's work may partially live in this worktree (commits, uncommitted edits): check the git state first, finish or repair what is there, and never duplicate work that is already committed and pushed. Then complete the task as briefed and report exactly as the brief says.
+</recycle-note>"""
+
+
+def recycle_prompt(full_prompt: str) -> str:
+    """The recycled session's prompt: the restart note ON TOP of the full
+    stage brief — a fresh session carries no context, so it never gets the
+    short continuation."""
+    return f"{RECYCLE_NOTE}\n\n{full_prompt}"
+
 
 def render(override: str | None, default: str, **variables: str) -> str:
     """Render an override or built-in template; unused variables are ignored.

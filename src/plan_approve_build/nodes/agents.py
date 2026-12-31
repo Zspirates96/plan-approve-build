@@ -23,6 +23,17 @@ signal for the stage key is cleared; the node then waits for the signal:
 nothing by the deadline -> :class:`AgentSignalTimeout` (the stage timeout —
 an idle session is NOT done: the agent may have delegated the work away).
 
+The wait carries a second witness, the CHANNEL MONITOR (``_ChannelMonitor``):
+an idle session whose pipeline MCP is not CONNECTED can never report (its tool
+catalog is snapshotted at session creation and never refreshes), and an idle
+session whose bus IS connected simply forgot to call its tool — the monitor
+(nudge) or REPLACES the session (gated re-assert + fresh session on the full
+brief) for the former, and nudges the agent for the latter, all inside the
+ONE stage deadline (replacements consume it, never reset it). The reporting
+channel's availability is guaranteed at every layer: the injection's readiness
+gate (registered is not available — ``McpBusUnavailable``), the pre-creation
+re-assert before every fresh session, and the in-wait monitor.
+
 Worktrees: every dev-server stage runs in the issue's own worktree on the
 issue's branch — ``issue/<slug>-<number>`` (the ``issue/`` namespace + the
 title's slug + the issue number, :func:`issue_branch_name`), cut from the
@@ -33,11 +44,14 @@ created once (by the first dev stage to run) and reused.
 
 Provisioning owns the agent TOOLCHAIN too: :func:`ensure_worktree` injects
 the ``pipeline`` + ``codegraph`` MCP entries into the server it provisions on
-(:mod:`plan_approve_build.opencode.mcp_config` — a missing reporting bus
-fails the node there loudly instead of burning its signal timeout; the
-pipeline entry's bearer is resolved from the backend's ``MCP_AUTH_TOKEN``)
-and indexes the fresh worktree with CodeGraph (best effort). Only the dev +
-test roles are injected — the production/deploy role runs shell-only
+(:mod:`plan_approve_build.opencode.mcp_config` — behind a READINESS GATE: a
+registered-but-not-CONNECTED bus fails the node there loudly with the
+diagnosis (:class:`~plan_approve_build.opencode.mcp_config.McpBusUnavailable`)
+instead of burning its signal timeout; the pipeline entry's bearer is
+resolved from the backend's ``MCP_AUTH_TOKEN``) and indexes the fresh
+worktree with CodeGraph (best effort). Injection re-asserts at the pre-creation
+point of every fresh agent session too (:func:`run_stage_agent`). Only the dev
++ test roles are injected — the production/deploy role runs shell-only
 sessions (``run_stage_shell``: no agent, nothing to report).
 
 Hard failures are caught by :func:`work_node` and converted into escalation
@@ -77,6 +91,7 @@ from plan_approve_build.mcp_signals import (
     CHUNK_SECS,
     FALLBACK_CHUNKS,
     HALT_KEY,
+    MONITOR_INTERVAL_SECS,
     STATUS_COMPLETE,
     STATUS_DELETED,
     STATUS_ERROR,
@@ -84,6 +99,7 @@ from plan_approve_build.mcp_signals import (
     event_channel,
     poke_message,
 )
+from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.auto_model import is_auto_model, resolve_auto_model
 from plan_approve_build.opencode.client import (
@@ -92,7 +108,7 @@ from plan_approve_build.opencode.client import (
     parse_model_ref,
 )
 from plan_approve_build.opencode.github import GitHubApiError
-from plan_approve_build.opencode.mcp_config import ensure_mcp_servers
+from plan_approve_build.opencode.mcp_config import ensure_mcp_servers, pipeline_connection
 from plan_approve_build.state import PipelineState
 
 log = logging.getLogger("plan_approve_build.nodes.agents")
@@ -444,6 +460,22 @@ class AgentSignalTimeout(RuntimeError):
     NOT a completion (it may have delegated the work to a background agent)."""
 
 
+class McpChannelDown(RuntimeError):
+    """The in-wait channel monitor's verdict: the stage session sits IDLE
+    without a report on file and the pipeline MCP is NOT connected on the
+    role's server (absent / ``failed`` / ``pending``) — or the session itself
+    is GONE (404 on the corrective nudge). The agent's report calls cannot
+    land, so waiting is pointless: :func:`run_stage_agent` REPLACES the
+    session (gated re-assert + fresh session + the full brief under the
+    recycle note) and keeps waiting on the ORIGINAL deadline — a restart
+    consumes the stage's remaining budget, it never resets it. Never reaches
+    :func:`work_node` (the recycle loop is its only catcher); the tag is a
+    backstop in case one ever escapes — the replacement path is the
+    opencode-class shape (a fresh session re-resolves the catalog)."""
+
+    error_class = "opencode"
+
+
 class StageStopped(RuntimeError):
     """The thread was stopped while the stage waited (the dashboard's halt
     marker — ``events_ns/<thread_id> -> halt``, status "stopped" — landed
@@ -756,6 +788,199 @@ def _signal_timeout_message(stage_id: str, timeout_secs: float, role: str) -> st
     )
 
 
+class _ChannelMonitor:
+    """The in-wait reporting-channel monitor — the wait's second witness.
+
+    The signal loop's own reads answer ONE question (has the report landed?);
+    this answers the other: CAN the report still land? While the stage waits,
+    every :data:`~plan_approve_build.mcp_signals.MONITOR_INTERVAL_SECS` (the
+    services' ``monitor_interval_secs`` — the injectable-cadence precedent of
+    ``signal_chunk_secs``) the monitor:
+
+    1. reads the session's active status (``GET /api/session/active``) — an
+       ACTIVE agent may still report, so nothing is done (the bus check below
+       runs only on the idle shape);
+    2. on IDLE-without-a-report (the wait loop reads the signal before every
+       tick — a landed report always wins first), reads the pipeline MCP's
+       connection status (``GET /api/mcp`` via :func:`
+       plan_approve_build.opencode.mcp_config.pipeline_connection`):
+       - NOT connected (absent / ``failed`` / ``pending``): the report calls
+         cannot land — raise :class:`McpChannelDown`; the caller REPLACES the
+         session (the catalog never refreshes in place, so a session whose
+         bus died cannot be healed by waiting).
+       - connected: the tools are there and the agent simply sat idle without
+         calling one — send the corrective nudge (:func:`
+         plan_approve_build.nodes.prompts.nudge_prompt`, a NEW message id, so
+         the crash-recovery intent marker follows it and "never send twice"
+         stays untouched). UNCAPPED by design: the stage's deadline bounds
+         the loop, and the timeout's message carries the nudge count.
+
+    Every probe failure degrades to "no verdict this tick" (the deadline
+    decides) — a blip in the monitor's own reads must never act on a healthy
+    stage. ``bind`` re-points the monitor at the CURRENT session (a restart
+    replaces it); the first tick lands one cadence after binding (the grace
+    that keeps a just-prompted session from being read mid-startup)."""
+
+    def __init__(
+        self,
+        services: Any,
+        *,
+        role: str,
+        thread_id: str | None,
+        stage_key: str,
+        run_id: str | None,
+        model: Any,
+        kind: str | None,
+        stats: dict,
+    ):
+        self._services = services
+        self._role = role
+        self._thread_id = thread_id
+        self._stage_key = stage_key
+        self._run_id = run_id
+        self._model = model
+        self._kind = kind
+        # The shared verdict counters ({"nudges", "restarts"}) — the recycle
+        # loop owns ``restarts``, the monitor owns ``nudges``; the stage
+        # timeout's message rides both (honest diagnosis, never a bare
+        # "did not report").
+        self._stats = stats
+        value = getattr(services, "monitor_interval_secs", None) if services is not None else None
+        try:
+            self._interval = max(0.0, float(value))
+        except (TypeError, ValueError):
+            self._interval = MONITOR_INTERVAL_SECS
+        self._client: Any = None
+        self._session_id: str | None = None
+        self._next_check = 0.0
+
+    def bind(self, client: Any, session_id: str | None) -> None:
+        """Point the monitor at the CURRENT session (a restart replaces it —
+        the new session gets its own registry entry and prompt). The first
+        tick lands one cadence out: the grace keeps a just-prompted session
+        from being read mid-startup (``interval`` 0 — the test seam — ticks
+        at once)."""
+        self._client = client
+        self._session_id = str(session_id) if session_id else None
+        self._next_check = time.monotonic() + self._interval
+
+    def tick(self) -> None:
+        """One monitor cycle — called from every wait-loop iteration after
+        the halt/agent-error/signal reads (their precedence is untouched:
+        the user's intent and a landed report both outrank the channel
+        verdict). Raises :class:`McpChannelDown` on the dead-channel verdict;
+        nudges on the idle-with-a-healthy-channel shape."""
+        if self._client is None or not self._session_id:
+            return
+        now = time.monotonic()
+        if now < self._next_check:
+            return
+        self._next_check = now + self._interval
+        # 1. Active? An agent that is still generating may still report —
+        #    the channel verdict waits for the idle shape.
+        try:
+            active = self._client.list_active_sessions() or {}
+        except Exception:  # noqa: BLE001 — a probe failure never acts
+            return
+        if self._session_id in active:
+            return
+        # 2. Idle (and no report on file — the loop read the signal before
+        #    ticking): the channel decides.
+        try:
+            usable, status, detail = pipeline_connection(self._client)
+        except Exception:  # noqa: BLE001 — an unreadable registry is no verdict
+            return
+        if not usable:
+            extra = f" ({detail})" if detail else ""
+            raise McpChannelDown(
+                f"the pipeline MCP is not connected on the '{self._role}' "
+                f"server (status: {status or 'unknown'}{extra}) while session "
+                f"{self._session_id} sits idle without a report — the agent's "
+                f"report calls cannot land"
+            )
+        self._nudge()
+
+    def _nudge(self) -> None:
+        """Send the corrective nudge to the idle session (the channel is
+        healthy — the agent just has to call its tool). A 404 (the session
+        is GONE) is a channel-down verdict in disguise: the wait's subject
+        no longer exists — raise for the replacement path. Any other send
+        failure degrades to "no verdict this tick" (the next tick retries;
+        the deadline is the backstop)."""
+        message_id = f"msg_pab_nudge_{uuid4().hex}" if self._run_id else None
+        try:
+            self._client.send_prompt(
+                self._session_id, prompts.nudge_prompt(self._kind), message_id=message_id
+            )
+        except OpenCodeError as exc:
+            if exc.status == 404:
+                raise McpChannelDown(
+                    f"stage session {self._session_id} is gone (404 on the "
+                    f"corrective nudge) — nothing can report for this stage "
+                    f"any more"
+                ) from exc
+            return
+        except Exception:  # noqa: BLE001 — a transient send failure never acts
+            return
+        self._stats["nudges"] += 1
+        log.warning(
+            "stage session %s (role '%s') idle without a report and the "
+            "pipeline MCP is connected — nudged it to report (nudge #%d)",
+            self._session_id,
+            self._role,
+            self._stats["nudges"],
+        )
+        if self._run_id:
+            # The intent marker follows the nudge: a crash re-run of the same
+            # run recovers THIS message (landed -> wait for the signal), never
+            # the superseded prompt, and never re-sends the original.
+            _track_session(
+                self._services,
+                self._thread_id,
+                self._stage_key,
+                self._session_id,
+                self._role,
+                run_id=self._run_id,
+                message_id=message_id,
+                model=self._model if isinstance(self._model, str) else None,
+            )
+
+
+def _inject_toolchain(services: Any, role: str, *, why: str) -> str:
+    """Re-assert the agent toolchain on one role's server: the ``pipeline`` +
+    ``codegraph`` injection AND its readiness gate (:func:`
+    plan_approve_build.opencode.mcp_config.ensure_mcp_servers` — registered is
+    not available). The env pair is read here exactly as provisioning reads it
+    (:func:`ensure_worktree`): the backend's OWN ``PAB_MCP_URL`` /
+    ``MCP_AUTH_TOKEN``. Raises through the injection's failure contract
+    (:class:`~plan_approve_build.opencode.mcp_config.McpBusUnavailable` when
+    the bus never reaches ``connected`` within the gate's budget) — the
+    caller's node fails loudly with the diagnosis instead of creating a
+    session that cannot report."""
+    outcome = ensure_mcp_servers(
+        services.client_for(role),
+        url=os.environ.get("PAB_MCP_URL"),
+        token=os.environ.get("MCP_AUTH_TOKEN"),
+    )
+    log.info("agent toolchain (%s — %s): %s", role, why, outcome)
+    return outcome
+
+
+def _discard_session(client: Any, session_id: str) -> None:
+    """Best-effort teardown of a REPLACED stage session: interrupt (stop any
+    generation still in flight — the dead-bus agent may have been mid-turn)
+    then delete (the session is dead weight by definition — its reporting
+    path is gone; the restart log is the record of the replacement)."""
+    try:
+        client.interrupt_session(session_id)
+    except Exception:  # noqa: BLE001 — best effort; the replacement decides
+        pass
+    try:
+        client.delete_session(session_id)
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+
+
 def _wait_for_signal(
     services: Any,
     thread_id: str | None,
@@ -764,6 +989,8 @@ def _wait_for_signal(
     *,
     stage_id: str = "",
     role: str = "",
+    monitor: Any = None,
+    deadline: float | None = None,
 ) -> dict:
     """Wait for the agent's report until the signal or the deadline.
 
@@ -772,13 +999,27 @@ def _wait_for_signal(
     replaces). Raises :class:`AgentSignalTimeout` past the deadline (the agent
     timeout — the configured ``agent_timeout``, else the 2h default).
 
+    ``monitor`` (a :class:`_ChannelMonitor`) is the wait's SECOND witness:
+    every wait-loop iteration ticks it AFTER the halt/agent-error/signal
+    reads — a landed report and the user's intent both outrank the channel
+    verdict — and its :class:`McpChannelDown` propagates untouched (a bus
+    failure degrades the WAKE-UP layer to polling, never the monitor's
+    verdict).
+
+    ``deadline`` (a monotonic instant) overrides the default ``now +
+    timeout_secs``: the recycle loop passes the stage's ONE deadline so a
+    session replacement CONSUMES the remaining budget instead of resetting
+    it — ``timeout_secs`` then only sizes the timeout message. ``None`` (the
+    default) computes it here.
+
     WAKE-UP: with an event bus (Redis) configured, the node listens on the
     thread's channel — publishers poke it after writing the store marker —
     and re-reads the store on every poke (milliseconds). Without pokes (Redis
     down, or unconfigured) it re-reads the store on a fallback cadence: the
     degradation floor equals the old pure-polling interval, never worse."""
     timeout_secs = float(timeout_secs)
-    deadline = time.monotonic() + timeout_secs
+    if deadline is None:
+        deadline = time.monotonic() + timeout_secs
     client = _redis_bus_client(services)
     if client is not None:
         try:
@@ -791,9 +1032,12 @@ def _wait_for_signal(
                 timeout_secs,
                 stage_id=stage_id,
                 role=role,
+                monitor=monitor,
             )
         except AgentSignalTimeout:
             raise  # the deadline is the deadline — never degrade past it
+        except McpChannelDown:
+            raise  # the channel verdict IS the action — never degrade it
         except Exception as exc:  # noqa: BLE001 — a bus failure degrades to polling
             log.warning(
                 "event-bus wait failed (stage '%s', thread %s): %s — degrading "
@@ -804,7 +1048,7 @@ def _wait_for_signal(
             )
     return _wait_via_polling(
         services, thread_id, stage_key, deadline, timeout_secs,
-        stage_id=stage_id, role=role,
+        stage_id=stage_id, role=role, monitor=monitor,
     )
 
 
@@ -818,13 +1062,15 @@ def _wait_via_events(
     *,
     stage_id: str,
     role: str,
+    monitor: Any = None,
 ) -> dict:
     """The event-driven wait: listen for pokes on the thread's channel; on a
     poke (or every ``signal_fallback_chunks``-th idle window) re-read the
     store — the marker is the truth, the poke body is never parsed. The
     deadline is checked EVERY window, so a timeout fires within one chunk.
-    Bus-level failures propagate to :func:`_wait_for_signal`, which degrades
-    them to polling."""
+    The channel monitor ticks every window (its own cadence gates the
+    probes). Bus-level failures propagate to :func:`_wait_for_signal`, which
+    degrades them to polling."""
     chunk = float(getattr(services, "signal_chunk_secs", CHUNK_SECS) or CHUNK_SECS)
     fallback_every = max(
         1, int(getattr(services, "signal_fallback_chunks", FALLBACK_CHUNKS) or FALLBACK_CHUNKS)
@@ -856,6 +1102,11 @@ def _wait_via_events(
                     )
                 idle_windows = 0
             skip_read = False
+            # The channel monitor ticks AFTER the store reads (a landed
+            # report outranks the verdict) and BEFORE the poke wait (a dead
+            # channel must not sleep through its replacement).
+            if monitor is not None:
+                monitor.tick()
             msg = pubsub.get_message(timeout=chunk)
             if msg is not None:
                 # A poke: re-read the store immediately (also resets the
@@ -885,10 +1136,13 @@ def _wait_via_polling(
     *,
     stage_id: str,
     role: str,
+    monitor: Any = None,
 ) -> dict:
     """The store-polling wait — the degradation floor (no event bus
     configured, or the bus failed mid-wait). Identical semantics to the old
-    sleep-poll loop."""
+    sleep-poll loop, plus the channel monitor's tick (every iteration; its
+    own cadence gates the probes — AFTER the store reads, so a landed report
+    outranks the verdict; BEFORE the sleep, so a dead channel acts at once)."""
     interval = float(getattr(services, "signal_poll_interval", 2.0) or 2.0)
     while True:
         _check_halt(services, thread_id)
@@ -900,6 +1154,8 @@ def _wait_via_polling(
             raise AgentSignalTimeout(
                 _signal_timeout_message(stage_id, timeout_secs, role)
             )
+        if monitor is not None:
+            monitor.tick()
         time.sleep(interval)
 
 
@@ -2436,6 +2692,17 @@ def _session_alive(client: Any, session_id: str) -> bool:
     return True
 
 
+def _message_landed(client: Any, session_id: str, message_id: str) -> bool:
+    """Whether the intent marker's prompt message EXISTS in the session
+    (the send landed). A 404 means it never did (the crash preceded the
+    send — fall through to a fresh send); ANY other failure conservatively
+    counts as landed (never double-send on a flaky server)."""
+    try:
+        return client.get_message(session_id, message_id) is not None
+    except Exception:  # noqa: BLE001 — conservative: assume landed
+        return True
+
+
 def run_stage_agent(
     state: PipelineState,
     services: Any,
@@ -2490,11 +2757,28 @@ def run_stage_agent(
     The RESULT is the agent's MCP SIGNAL, never its last chat message: before
     the prompt is sent the session is registered in the MCP registry (the
     pipeline MCP server rejects tool calls from unregistered sessions) and any
-    STALE signal for the stage key is cleared; the run then waits for the
-    signal (:func:`_wait_for_signal`). ``complete`` -> ``(output, payload)``;
-    ``error`` -> :class:`AgentReportedError`; nothing by the deadline ->
-    :class:`AgentSignalTimeout` (the agent timeout — the configured
-    ``agent_timeout``, else the 2h default).
+    STALE signal for the stage key is cleared (the in-flight recovery skips
+    the clear — the report may have landed while this run was dead); the run
+    then waits for the signal (:func:`_wait_for_signal`). ``complete`` ->
+    ``(output, payload)``; ``error`` -> :class:`AgentReportedError`; nothing
+    by the deadline -> :class:`AgentSignalTimeout` (the agent timeout — the
+    configured ``agent_timeout``, else the 2h default — its message carrying
+    the monitor's nudge/restart counts when it acted).
+
+    THE CHANNEL MONITOR is the wait's second witness (``_ChannelMonitor``):
+    while the stage waits, the session's active status is checked on a cadence
+    and — on the IDLE-without-a-report shape — the pipeline MCP's connection
+    status decides: a DEAD bus (the report calls cannot land; a session's tool
+    catalog never refreshes in place) raises :class:`McpChannelDown` and this
+    function REPLACES the session (discard + gated toolchain re-assert + a
+    fresh session taking the FULL brief under the recycle note + a fresh
+    registry entry + rewritten tracking), keeping waiting on the ORIGINAL
+    deadline — replacements consume the stage's budget, they never reset it.
+    A HEALTHY bus with an idle agent that never reported draws the corrective
+    nudge (:func:`plan_approve_build.nodes.prompts.nudge_prompt`, uncapped —
+    the deadline bounds it). Every FRESH creation is preceded by the
+    pre-creation toolchain re-assert (:func:`_inject_toolchain`) so the new
+    catalog resolves against a verified-CONNECTED bus.
 
     CRASH RECOVERY (``run_id``): a run that died mid-stage is re-enqueued by
     Aegra's lease reaper and the graph resumes at the last checkpoint — the
@@ -2591,6 +2875,18 @@ def run_stage_agent(
         recovered = False
         adopted = False
     if not session_id:
+        # The PRE-CREATION re-assert: the toolchain injection (with its
+        # readiness gate — registered is not available) that ran at node start
+        # is re-asserted IMMEDIATELY before the session is created. A
+        # session's tool catalog resolves at creation and never refreshes, so
+        # the gate guarantees the catalog is built against a verified-CONNECTED
+        # bus — and a stuck entry is revived on the spot (the gate's
+        # ``/connect`` lever: empirically, a same-config replace-PUT provokes
+        # NOTHING and a failed entry never recovers passively — POST
+        # .../connect forces a fresh dial in under a second). A bus that
+        # never connects fails the node HERE — loudly, with the diagnosis —
+        # instead of creating a session that can never report.
+        _inject_toolchain(services, role, why="pre-creation re-assert")
         session_id = client.create_session(
             title=stage_id,
             directory=directory,
@@ -2628,8 +2924,13 @@ def run_stage_agent(
     # -- the signal bus ------------------------------------------------------
     # The stage's result arrives as the agent's MCP report — register the
     # session (the MCP server rejects tool calls from unregistered sessions)
-    # BEFORE any prompt is sent, and resolve the wait cap once for both the
-    # recovery and the fresh-send path below.
+    # BEFORE any prompt is sent, and resolve the wait cap ONCE for both the
+    # recovery and the fresh-send path: the channel monitor's session
+    # replacements SHARE this one deadline (a replacement consumes the stage's
+    # remaining budget — it never resets it, so the timeout stays "bounded,
+    # never endless" no matter how many times the reporting bus dies mid-run).
+    # ``stats`` are the monitor's and the replacement loop's shared counters —
+    # the stage timeout's message rides both (honest diagnosis).
     _register_stage_session(
         services,
         thread_id,
@@ -2641,71 +2942,176 @@ def run_stage_agent(
         run_id=run_id,
     )
     wait_secs = effective_agent_timeout(services)
-    if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
-        # This run already sent its prompt (the intent marker carries the
-        # current run_id — the session may be the state's own (a later
-        # round) or the one just recovered): the agent run is in flight — or
-        # finished during the outage, its signal already on file. Wait for
-        # the SIGNAL; never send twice, and NEVER clear (the report may have
-        # landed while this run was dead).
-        message_id = str(tracked["message_id"])
-        try:
-            landed = client.get_message(session_id, message_id) is not None
-        except Exception:  # noqa: BLE001 — conservative: assume landed; never double-send
-            landed = True
-        if landed:
-            payload = _wait_for_signal(
-                services, thread_id, key, wait_secs, stage_id=stage_id, role=role
-            )
-            # The marker is consumed: a later round of the SAME run must send
-            # its own prompt, not recover this one. The resolved model stays
-            # on the tracking item for the dashboard's live metadata.
-            _track_session(services, thread_id, key, session_id, role, model=model)
-            output, payload = _finish_signal(payload)
-            return output, payload, {
-                "sessions": sessions,
-                "stage_models": record_stage_model(state, stage_id, model),
-                **model_updates,
-            }
-        # 404: the intent was written but the prompt never landed — fall
-        # through and send it fresh (the marker is rewritten below).
-    # A stale signal (the failed attempt's report, on the SAME adopted
-    # session) must never be picked up as THIS run's result: clear before the
-    # send, so the next signal on file can only be this run's.
-    _clear_signal(services, thread_id, key)
-    # Track the session BEFORE the wait: a cancel during the wait would
-    # otherwise leave it untracked and unstoppable. With ``run_id`` the
-    # intent marker (this run + the prompt's message id) rides the same item
-    # — a crash re-run recovers THIS prompt instead of sending a second one.
-    # The send is idempotent on that message id (the client's contract): a
-    # re-run that somehow re-sends gets the original message back.
-    prompt_message_id = f"msg_pab_{uuid4().hex}" if run_id else None
-    _track_session(
+    deadline = time.monotonic() + wait_secs
+    stats = {"nudges": 0, "restarts": 0}
+    monitor = _ChannelMonitor(
         services,
-        thread_id,
-        key,
-        session_id,
-        role,
+        role=role,
+        thread_id=thread_id,
+        stage_key=key,
         run_id=run_id,
-        message_id=prompt_message_id,
-        model=model if isinstance(model, str) else None,
+        model=model,
+        kind=kind,
+        stats=stats,
     )
-    client.send_prompt(
-        session_id,
-        (retry_prompt or prompt) if resumed else prompt,
-        message_id=prompt_message_id,
+    # This run already sent its prompt (the intent marker carries the current
+    # run_id — the session may be the state's own (a later round) or the one
+    # just recovered) AND the prompt message exists: the agent run is in
+    # flight — or finished during the outage, its signal already on file.
+    # Wait for the SIGNAL; never send twice, and NEVER clear (the report may
+    # have landed while this run was dead). A prompt that never landed (404,
+    # or an unreadable message — conservative: assume landed) or an intent
+    # from ANOTHER run falls through to the normal send below.
+    recovery_wait = bool(
+        run_id
+        and tracked.get("run_id") == run_id
+        and tracked.get("message_id")
+        and _message_landed(client, session_id, str(tracked["message_id"]))
     )
-    # The wait is the SIGNAL, not the session: the agent reports through the
-    # pipeline MCP server (the tool call lands in the store); the deadline is
-    # the stage timeout — an idle session without a report is NOT done (the
-    # agent may have delegated the work away).
-    payload = _wait_for_signal(
-        services, thread_id, key, wait_secs, stage_id=stage_id, role=role
-    )
+    if not recovery_wait:
+        # A stale signal (the failed attempt's report, on the SAME adopted
+        # session) must never be picked up as THIS run's result: clear before
+        # the send, so the next signal on file can only be this run's.
+        _clear_signal(services, thread_id, key)
+    # The fresh prompt's message id (the intent marker's key); the recovery
+    # path sends nothing and never reads one (a channel replacement assigns
+    # its own below).
+    prompt_message_id = f"msg_pab_{uuid4().hex}" if run_id else None
+    text = None if recovery_wait else ((retry_prompt or prompt) if resumed else prompt)
+    if not recovery_wait:
+        # Track the session BEFORE the wait: a cancel during the wait would
+        # otherwise leave it untracked and unstoppable. With ``run_id`` the
+        # intent marker (this run + the prompt's message id) rides the same
+        # item — a crash re-run recovers THIS prompt instead of sending a
+        # second one. The send is idempotent on that message id (the client's
+        # contract): a re-run that somehow re-sends gets the original back.
+        _track_session(
+            services,
+            thread_id,
+            key,
+            session_id,
+            role,
+            run_id=run_id,
+            message_id=prompt_message_id,
+            model=model if isinstance(model, str) else None,
+        )
+    while True:
+        if text is not None:
+            client.send_prompt(session_id, text, message_id=prompt_message_id)
+        # The wait is the SIGNAL, not the session: the agent reports through
+        # the pipeline MCP server (the tool call lands in the store); the
+        # deadline is the stage timeout — an idle session without a report is
+        # NOT done (the agent may have delegated the work away). The monitor
+        # is the wait's second witness: an idle session whose bus is DEAD
+        # cannot report at all (its catalog never refreshes) — the channel
+        # verdict replaces the session instead of burning the deadline.
+        monitor.bind(client, session_id)
+        try:
+            # The SHARED deadline rides every attempt: a replacement consumes
+            # the stage's remaining budget, it never resets it — and
+            # ``wait_secs`` stays the timeout message's number (the full
+            # stage cap, not "what was left").
+            payload = _wait_for_signal(
+                services,
+                thread_id,
+                key,
+                wait_secs,
+                stage_id=stage_id,
+                role=role,
+                monitor=monitor,
+                deadline=deadline,
+            )
+            break
+        except McpChannelDown as exc:
+            stats["restarts"] += 1
+            log.warning(
+                "stage '%s' (thread %s, session %s): the reporting channel is "
+                "unusable while the session sits idle without a report — %s. "
+                "Replacing the session (restart #%d; the stage's deadline is "
+                "shared, never reset)",
+                stage_id,
+                thread_id,
+                session_id,
+                exc,
+                stats["restarts"],
+            )
+            _discard_session(client, session_id)
+            # The replacement is GATED: re-assert the toolchain (injection +
+            # readiness gate) so the fresh session is only created against a
+            # verified-CONNECTED bus. A bus that stays down fails the node
+            # HERE (McpBusUnavailable, loud, diagnosed) instead of spinning
+            # replacements.
+            _inject_toolchain(
+                services, role, why="session restart (reporting-channel outage)"
+            )
+            session_id = client.create_session(
+                title=stage_id,
+                directory=directory,
+                model=model,
+                permissions=permissions,
+                metadata={
+                    "pipeline_stage": stage_id,
+                    "session_key": key,
+                    "thread_id": thread_id,
+                    "kind": kind,
+                },
+            )
+            sessions[key] = session_id
+            # The registry is keyed by SESSION id: the replacement gets its
+            # own entry (the MCP server resolves every tool call through it).
+            _register_stage_session(
+                services,
+                thread_id,
+                session_id,
+                stage_id=stage_id,
+                stage_key=key,
+                kind=kind,
+                role=role,
+                run_id=run_id,
+            )
+            prompt_message_id = f"msg_pab_{uuid4().hex}" if run_id else None
+            _track_session(
+                services,
+                thread_id,
+                key,
+                session_id,
+                role,
+                run_id=run_id,
+                message_id=prompt_message_id,
+                model=model if isinstance(model, str) else None,
+            )
+            # A fresh session carries NO context: the FULL brief under the
+            # recycle note (never the continuation), with the worktree-state
+            # warning — the interrupted attempt's commits survive the
+            # replacement.
+            text = prompts.recycle_prompt(prompt)
+        except AgentSignalTimeout as exc:
+            notes = []
+            if stats["nudges"]:
+                notes.append(f"nudged {stats['nudges']}x while idle without a report")
+            if stats["restarts"]:
+                notes.append(
+                    f"restarted the session {stats['restarts']}x on reporting-channel outages"
+                )
+            if notes:
+                raise AgentSignalTimeout(
+                    f"{exc} — during the wait the channel monitor {' and '.join(notes)}"
+                ) from exc
+            raise
     if run_id:
         # The work is in hand: clear the intent marker (see above), keeping
         # the resolved model for live display until the next execution.
         _track_session(services, thread_id, key, session_id, role, model=model)
+    if stats["restarts"]:
+        # A report that RACED the replacement (the old session's late signal
+        # landing while the fresh wait's first store read already saw "none")
+        # completes the stage on the OLD session's work — interrupt the
+        # recycled session so its redundant run cannot double-commit into the
+        # worktree. No-op when it already reported or stopped.
+        try:
+            client.interrupt_session(session_id)
+        except Exception:  # noqa: BLE001 — best effort; the result stands
+            pass
     output, payload = _finish_signal(payload)
     return output, payload, {
         "sessions": sessions,

@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -38,11 +39,16 @@ from plan_approve_build.opencode.client import (
 )
 from plan_approve_build.opencode.mcp_config import (
     CODEGRAPH_SERVER,
+    MCP_GATE_LEVER_ATTEMPTS,
+    MCP_GATE_WINDOW_SECS,
+    MCP_READY_POLL_SECS,
     PIPELINE_SERVER,
+    McpBusUnavailable,
     codegraph_config,
     ensure_mcp_servers,
     pipeline_config,
 )
+from plan_approve_build.opencode import mcp_config as mcp_config_module
 from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
@@ -5494,8 +5500,11 @@ def test_codegraph_entry_shape():
 
 
 class _FakeClient:
-    """Records ``add_mcp_server`` calls; scripts PUT failures, the registry
-    listing's shape, and a listing error (the unreachable server)."""
+    """Records ``add_mcp_server`` / ``connect_mcp_server`` calls; scripts PUT
+    failures, revival-lever failures (the best-effort principle: a lever that
+    fails never masks the polling verdict), the registry listing's shape (a
+    single listing or a per-read SCRIPT), and a listing error (the
+    unreachable server)."""
 
     def __init__(
         self,
@@ -5503,32 +5512,53 @@ class _FakeClient:
         fail: set[str] = frozenset(),
         listing: Any = None,
         list_error: Exception | None = None,
+        list_script: list | None = None,
+        connect_error: Exception | None = None,
     ):
         self.puts: list[tuple[str, dict]] = []
+        self.connects: list[str] = []
         self.fail = set(fail)
         self.listing = listing  # None -> derived from the successful puts
         self.list_error = list_error
         self.list_calls = 0
+        self.connect_error = connect_error
+        # Per-read listings (the readiness gate's convergence scripts): the
+        # Nth ``list_mcp_servers`` call answers the Nth entry; the LAST entry
+        # repeats once the script runs out (the gate's terminal state).
+        self.list_script = list(list_script) if list_script is not None else None
 
     def add_mcp_server(self, name: str, config: dict) -> None:
         self.puts.append((name, config))
         if name in self.fail:
             raise OpenCodeError(500, "mcp add failed (fake)")
 
+    def connect_mcp_server(self, name: str) -> None:
+        self.connects.append(name)
+        if self.connect_error is not None:
+            raise self.connect_error
+
     def list_mcp_servers(self) -> Any:
         self.list_calls += 1
         if self.list_error is not None:
             raise self.list_error
+        if self.list_script is not None:
+            if len(self.list_script) > 1:
+                return self.list_script.pop(0)
+            return self.list_script[0]
         if self.listing is not None:
             return self.listing
         return [{"name": n, "status": {"status": "connected"}} for n, _ in self.puts]
 
 
-def test_happy_path_is_exactly_two_puts_and_no_listing():
+def test_happy_path_is_two_puts_and_one_gate_read():
+    """The happy shape: exactly two PUTs and ONE registry read — the
+    readiness gate (registered is not available) ends at once when the entry
+    already reports ``connected``."""
     client = _FakeClient()
     outcome = _ensure(client)
     assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
-    assert client.list_calls == 0  # the happy path never re-checks
+    assert client.list_calls == 1  # the gate's single, immediately-usable read
+    assert "connected" in outcome
     bodies = dict(client.puts)
     assert bodies[PIPELINE_SERVER] == pipeline_config(_URL, _TOKEN)
     assert bodies[PIPELINE_SERVER]["headers"]["Authorization"] == f"Bearer {_TOKEN}"
@@ -5599,26 +5629,166 @@ def test_put_fails_pipeline_absent_raises_loudly_before_codegraph():
 
 
 def test_put_fails_pipeline_present_proceeds():
-    """PUT failed but the entry is registered (drift/reinstall left it):
-    log + proceed — the tools are there."""
+    """PUT failed but the entry is registered AND connected (drift/reinstall
+    left it): log + proceed through the gate — the tools are there."""
     client = _FakeClient(
         fail={PIPELINE_SERVER},
         listing=[{"name": PIPELINE_SERVER, "status": {"status": "connected"}}],
     )
-    outcome = _ensure(client)
+    outcome = _ensure(client, ready_timeout=0.05)
     assert "pre-existing" in outcome
+    assert "connected" in outcome
     assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
 
 
 def test_listing_shape_mapping_counts_as_present():
-    """The presence check tolerates the name -> status mapping shape too
-    (the envelope varies across OpenCode versions)."""
+    """The presence/gate check tolerates the name -> status MAPPING shape too
+    (the envelope varies across OpenCode versions): a mapping-shape entry
+    reporting ``connected`` proceeds through the pre-existing path."""
     client = _FakeClient(
         fail={PIPELINE_SERVER},
-        listing={PIPELINE_SERVER: {"status": {"status": "failed"}}},
+        listing={PIPELINE_SERVER: {"status": {"status": "connected"}}},
     )
-    outcome = _ensure(client)
+    outcome = _ensure(client, ready_timeout=0.05)
     assert "pre-existing" in outcome
+
+
+def test_mapping_shape_failed_status_still_gates():
+    """The mapping shape carries the SAME readiness gate: ``failed`` is not
+    ``connected`` — the loud failure stands (the post-mortem's conflation is
+    gone: registered is never "available" by itself)."""
+    client = _FakeClient(
+        listing={PIPELINE_SERVER: {"status": {"status": "failed"}}}
+    )
+    with pytest.raises(McpBusUnavailable):
+        _ensure(client, ready_timeout=0.05)
+
+
+def test_gate_polls_until_connected():
+    """The readiness gate: a ``pending``/``failed`` reading at injection
+    converges on ``connected`` once the server's client reconnects — the
+    deploy-blip shape (the bus is up seconds after the PUT answered 204)."""
+    client = _FakeClient(
+        list_script=[
+            [{"name": PIPELINE_SERVER, "status": {"status": "pending"}}],
+            [{"name": PIPELINE_SERVER, "status": {"status": "connected"}}],
+        ]
+    )
+    outcome = _ensure(client, ready_timeout=0.05)
+    assert "connected" in outcome
+    assert client.list_calls == 2  # the first read is not the verdict
+
+
+def test_gate_budget_exhausted_raises_with_the_observed_status():
+    """A bus that never connects fails the injection LOUDLY with the
+    diagnosis — the observed status + the entry's error detail + the host URL
+    (the thread-3 shape: every PUT answered 204 while the server's client had
+    given up reconnecting). The codegraph PUT is never attempted (the gate is
+    the pipeline ladder's last rung — same shape as the absent-entry
+    failure)."""
+    client = _FakeClient(
+        listing=[
+            {
+                "name": PIPELINE_SERVER,
+                "status": {"status": "failed", "error": "connection refused"},
+            }
+        ]
+    )
+    with pytest.raises(McpBusUnavailable) as excinfo:
+        _ensure(client, ready_timeout=0.05)
+    message = str(excinfo.value)
+    assert "failed" in message
+    assert _URL in message
+    assert "connection refused" in message
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER]
+
+
+def test_gate_needs_auth_names_the_token_mismatch():
+    """``needs_auth`` is NOT a terminal refusal: it rides the gate's full
+    cadence (the levers get their attempts — the self-healing philosophy
+    extends to a re-connected entry), and the FINAL raise still NAMES the
+    token mismatch (the report's "auth failures look identical to downtime":
+    a genuine mismatch survives the levers — the 401ing host re-dials into
+    the same rejection — and the diagnosis says so)."""
+    client = _FakeClient(
+        listing=[{"name": PIPELINE_SERVER, "status": {"status": "needs_auth"}}]
+    )
+    with pytest.raises(McpBusUnavailable, match="MCP_AUTH_TOKEN"):
+        _ensure(client, ready_timeout=0.05)
+    assert client.connects == []  # the window (30s) never elapsed — no lever
+
+
+def test_gate_revival_lever_is_connect(monkeypatch):
+    """A stuck bus gets the REVIVAL lever at each window end — empirical
+    against opencode v2.6.7 (live experiments): a ``failed`` entry never
+    recovers passively, and a SAME-CONFIG replace-PUT provokes nothing;
+    ``POST .../connect`` forces a fresh dial (failed/disabled -> connected
+    in under a second, a safe no-op on connected). The lever touches ONLY
+    the connection (no re-PUT, no config churn), and the attempts cap
+    holds: exactly MCP_GATE_LEVER_ATTEMPTS levers inside the wait (no
+    storm). The polling verdict stands either way."""
+    monkeypatch.setattr(mcp_config_module, "MCP_GATE_WINDOW_SECS", 0.0)
+    monkeypatch.setattr(mcp_config_module, "MCP_READY_POLL_SECS", 0.0)
+    client = _FakeClient(
+        listing=[{"name": PIPELINE_SERVER, "status": {"status": "failed"}}]
+    )
+    with pytest.raises(McpBusUnavailable):
+        _ensure(client, ready_timeout=0.05)
+    assert client.connects == [PIPELINE_SERVER] * MCP_GATE_LEVER_ATTEMPTS
+    # The lever never re-PUTs: the injection's PUT is the only one.
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER]
+
+
+def test_gate_does_not_lever_before_the_window():
+    """The anti-storm pin: a short budget inside the first window fires NO
+    lever — the passive window is the grace (a booting stack's bus has time
+    to answer /health before any re-dial is forced)."""
+    client = _FakeClient(
+        listing=[{"name": PIPELINE_SERVER, "status": {"status": "failed"}}]
+    )
+    with pytest.raises(McpBusUnavailable):
+        _ensure(client, ready_timeout=0.05)  # << MCP_GATE_WINDOW_SECS
+    assert client.connects == []
+
+
+def test_gate_lever_failure_never_masks_the_wait(monkeypatch):
+    """The best-effort principle: a lever that fails (a build without the
+    route — 404 — a server blip) is logged and the gate rides its cadence to
+    the deadline anyway (loud, diagnosed — never a silent proceed, never a
+    masked verdict)."""
+    monkeypatch.setattr(mcp_config_module, "MCP_GATE_WINDOW_SECS", 0.0)
+    monkeypatch.setattr(mcp_config_module, "MCP_READY_POLL_SECS", 0.0)
+    client = _FakeClient(
+        listing=[{"name": PIPELINE_SERVER, "status": {"status": "failed"}}],
+        connect_error=OpenCodeError(404, "not found"),
+    )
+    with pytest.raises(McpBusUnavailable) as excinfo:
+        _ensure(client, ready_timeout=0.05)
+    assert client.connects == [PIPELINE_SERVER] * MCP_GATE_LEVER_ATTEMPTS
+    assert "failed" in str(excinfo.value)  # the polling verdict stands
+
+
+def test_gate_failure_is_the_opencode_error_class():
+    """The gate's failure retries in a FRESH session (the escalation's
+    "continue" policy reads ``error_class``): once the bus is back, the new
+    catalog resolves with the tools — a session's catalog never refreshes."""
+    assert McpBusUnavailable.error_class == "opencode"
+    from plan_approve_build.nodes.agents import _error_class
+
+    assert _error_class(McpBusUnavailable("bus down")) == "opencode"
+
+
+def test_gate_budget_constants():
+    """The gate's cadence is pinned: a 5s poll, a 30s window, TWO /connect
+    levers at the window ends (t≈30/60 — it covers a stack restart's boot
+    window: the container answers /health seconds after recreate, the entry's
+    own dial takes ~1-2s). The default budget is windows x (levers + 1)
+    (~90s): EVERY lever gets one full window of observation time, so the
+    last re-dial's convergence is seen before the gate raises — far below
+    any stage's signal timeout."""
+    assert MCP_READY_POLL_SECS == 5.0
+    assert MCP_GATE_WINDOW_SECS == 30.0
+    assert MCP_GATE_LEVER_ATTEMPTS == 2
 
 
 def test_recheck_failure_is_loud_too():
@@ -5641,6 +5811,194 @@ def test_codegraph_failure_is_never_fatal():
     assert CODEGRAPH_SERVER in outcome and "failed" in outcome
     assert PIPELINE_SERVER in outcome
     assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+
+
+# --------------------------------------------------------------------------
+# The in-wait channel monitor + session recycle (nodes/agents.py:
+# _ChannelMonitor / run_stage_agent). The wait's SECOND witness: an idle
+# session whose pipeline MCP is dead can never report (its catalog is
+# snapshotted at creation), so the session is REPLACED; an idle session on a
+# healthy bus simply forgot to call its tool, so it is NUDGED. These pins
+# drive ``run_stage_agent`` directly against the mock with the monitor's
+# cadence scripted and the agent idle without reporting.
+# --------------------------------------------------------------------------
+
+# The IMPLEMENTATION-stage brief default_respond resolves (the monitor tests
+# reuse it so the recycled session's full prompt reports like a real one).
+_IMPL_PROMPT = (
+    "You are the IMPLEMENTATION stage of an autonomous coding pipeline. "
+    "Implement the plan, commit, push to the issue branch, then report with "
+    "the pipeline_implement_submit tool."
+)
+
+
+def _monitor_services(*, poll=0.01, monitor=0.0, agent_timeout=1):
+    """mock_services wired for the channel monitor: the deterministic
+    store-polling wait (no event bus), a fast poll cadence, the monitor's
+    interval, and a short agent timeout (the deadline floor is 1s)."""
+    services, mock, _gh = mock_services()
+    services.redis = None  # the pure store-polling path
+    services.signal_poll_interval = poll
+    services.monitor_interval_secs = monitor
+    services.agent_timeout = agent_timeout
+    return services, mock, _gh
+
+
+def test_channel_monitor_pre_creation_reassert_injects_before_the_session():
+    """A FRESH session's creation is preceded by the toolchain re-assert
+    (injection + readiness gate): the pipeline PUT lands and the gate reads
+    the registry BEFORE the session exists — the catalog resolves against a
+    verified-CONNECTED bus."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-preassert",
+    )
+    # The injection landed (pipeline + codegraph) and the gate read the
+    # registry at least once; the session was created against it.
+    names = [p["name"] for p in mock.mcp_puts]
+    assert "pipeline" in names and "codegraph" in names
+    assert mock.mcp_reads >= 1
+    assert updates["sessions"]["implement"] in mock.sessions
+
+
+def test_channel_monitor_nudges_an_idle_agent_on_a_healthy_bus():
+    """Idle + no report + pipeline CONNECTED -> the agent forgot to call its
+    tool: the monitor sends the corrective nudge (naming the stage's submit
+    tool), the SAME session is kept (no recycle), and the nudged agent's
+    reply is the stage's report."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+    from plan_approve_build.nodes.prompts import NUDGE_MARKER
+
+    services, mock, _gh = _monitor_services()
+    mock.silent_prompts_remaining = 1  # the stage prompt does NOT report
+    mock.nudge_reports_after = 1  # the nudge DOES report
+
+    text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-nudge",
+    )
+    # Exactly one nudge, naming the implement stage's submit tool.
+    assert len(mock.nudges) == 1
+    assert mock.nudges[0].startswith(NUDGE_MARKER)
+    assert "pipeline_implement_submit" in mock.nudges[0]
+    # The session was NOT recycled — one session, and the report is the
+    # nudge's reply.
+    assert len(mock.sessions) == 1
+    assert text == "Re-reporting now."
+    assert updates["sessions"]["implement"] in mock.sessions
+
+
+def test_channel_monitor_replaces_a_session_whose_bus_died():
+    """Idle + no report + pipeline NOT connected -> the report calls cannot
+    land (the catalog never refreshes): the session is REPLACED — the old one
+    interrupted + deleted, a fresh one created against a re-asserted (now
+    connected) bus, taking the FULL brief under the recycle note — and the
+    wait continues on the SAME deadline."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+    from plan_approve_build.nodes.prompts import RECYCLE_NOTE
+
+    services, mock, _gh = _monitor_services()
+    mock.silent_prompts_remaining = 1  # the first prompt does NOT report
+    # The monitor's registry read sees the bus dead; the restart gate's read
+    # (and every later read) sees it connected again.
+    mock.mcp_status_callable = lambda: "failed" if mock.mcp_reads == 2 else None
+
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-restart",
+    )
+    new_sid = updates["sessions"]["implement"]
+    # The old session was deleted (only the replacement remains) and the
+    # replacement was created against the re-asserted bus.
+    assert len(mock.sessions) == 1
+    assert new_sid in mock.sessions
+    # The replacement carries the FULL brief under the recycle note.
+    first_prompt = mock.sessions[new_sid]["prompts"][0]
+    assert "<recycle-note>" in first_prompt
+    assert RECYCLE_NOTE.strip() in first_prompt
+    assert "IMPLEMENTATION stage" in first_prompt
+    # The discard interrupted the OLD session first; the race guard (a
+    # report landing across the replacement completes the stage on the OLD
+    # session's work) interrupts the NEW one at the end.
+    assert mock.interrupts[0] != new_sid
+    assert mock.interrupts[-1] == new_sid
+
+
+def test_channel_monitor_active_session_is_left_alone():
+    """An ACTIVE agent may still report — the monitor never nudges or
+    recycles it, whatever the bus says. The stage times out plainly (no
+    nudge/restart counters in the message)."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, run_stage_agent
+
+    services, mock, _gh = _monitor_services(monitor=0.25, agent_timeout=1)
+    mock.all_sessions_running = True  # every session reads as running
+    mock.silent_prompts_remaining = 1  # the agent never reports
+
+    with pytest.raises(AgentSignalTimeout) as excinfo:
+        run_stage_agent(
+            {"sessions": {}}, services, role="dev", stage_id="implement",
+            prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-active",
+        )
+    assert mock.nudges == []
+    message = str(excinfo.value)
+    assert "nudged" not in message and "restarted" not in message
+
+
+def test_channel_monitor_timeout_message_carries_the_nudge_count():
+    """The deadline is the backstop for an uncapped nudge loop: when the
+    stage times out after nudging, the AgentSignalTimeout message says so
+    (honest diagnosis, never a bare "did not report")."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, run_stage_agent
+
+    services, mock, _gh = _monitor_services(monitor=0.25, agent_timeout=1)
+    mock.silent_prompts_remaining = 1  # never reports
+    mock.nudge_reports_after = None  # the nudge never reports either
+
+    with pytest.raises(AgentSignalTimeout) as excinfo:
+        run_stage_agent(
+            {"sessions": {}}, services, role="dev", stage_id="implement",
+            prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-timeout",
+        )
+    message = str(excinfo.value)
+    assert mock.nudges  # the monitor did act
+    assert re.search(r"nudged \d+x", message), message
+
+
+def test_channel_monitor_timeout_message_carries_the_restart_count():
+    """A restart followed by an uncapped-nudge timeout reports BOTH counters
+    in the deadline message (the replacement consumed budget, the nudges
+    piled up on the healthy bus)."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, run_stage_agent
+
+    services, mock, _gh = _monitor_services(monitor=0.25, agent_timeout=1)
+    mock.silent_prompts_remaining = 2  # both the first prompt AND the recycle
+    # prompt stay silent — the replacement never reports either
+    mock.nudge_reports_after = None
+    # The first session's monitor read sees the bus dead -> one restart; the
+    # restart gate and the second session's monitor read see it connected.
+    mock.mcp_status_callable = lambda: "failed" if mock.mcp_reads == 2 else None
+
+    with pytest.raises(AgentSignalTimeout) as excinfo:
+        run_stage_agent(
+            {"sessions": {}}, services, role="dev", stage_id="implement",
+            prompt=_IMPL_PROMPT, kind="implement", thread_id="tid-restart-timeout",
+        )
+    message = str(excinfo.value)
+    assert re.search(r"restarted the session \d+x", message), message
+    assert re.search(r"nudged \d+x", message), message
+
+
+def test_channel_down_is_the_opencode_error_class():
+    """The replacement path is the opencode-class shape (a fresh session
+    re-resolves the catalog) — the backstop tag if a McpChannelDown ever
+    escapes the recycle loop to the escalation wrapper."""
+    from plan_approve_build.nodes.agents import McpChannelDown, _error_class
+
+    assert McpChannelDown.error_class == "opencode"
+    assert _error_class(McpChannelDown("bus down")) == "opencode"
 
 
 def _recording_client(seen: dict, payload: Any, status: int = 204) -> OpenCodeClient:
@@ -5676,6 +6034,18 @@ def test_add_mcp_server_url_encodes_the_name():
     client = _recording_client(seen, None)
     client.add_mcp_server("my server", {"type": "remote", "url": _URL})
     assert seen["raw_path"] == b"/api/experimental/mcp/my%20server"
+
+
+def test_connect_mcp_server_posts_the_connect_route():
+    """The revival lever's route (verified against opencode v2.6.7 — the
+    behavior pinned live: failed/disabled -> connected in under a second,
+    a safe no-op on connected): POST /api/experimental/mcp/{name}/connect —
+    the name rides the path percent-encoded like every other path param."""
+    seen: dict = {}
+    client = _recording_client(seen, None)
+    assert client.connect_mcp_server("pipeline") is None
+    assert seen["method"] == "POST"
+    assert seen["raw_path"] == b"/api/experimental/mcp/pipeline/connect"
 
 
 def test_list_mcp_servers_unwraps_the_location_data_envelope():

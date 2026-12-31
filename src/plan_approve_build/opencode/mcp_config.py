@@ -56,6 +56,37 @@ any PUT) — the injection cannot produce a reporting bus without both, and a
 stage without the bus cannot report at all, so provisioning must not proceed
 (the node's normal failure path turns it into the stage_error escalation).
 
+**The readiness gate — registered is not available** (the reporting-channel
+guarantee, issue thread-3 post-mortem): a 204 from the registry PUT proves the
+ENTRY landed, never that the OpenCode server's MCP client is CONNECTED to the
+host — against a real stack a ~5s deploy blip recreated the pipeline MCP
+container, the server's client exhausted its reconnect budget (3 attempts in
+3.4s, then silence), and every later injection "succeeded" while the sessions
+created against it resolved WITHOUT the ``pipeline_*`` tools (a session's tool
+catalog is snapshotted at creation and never refreshed). So the injector no
+longer stops at the PUT: after it lands, :func:`_wait_pipeline_ready` polls
+``GET /api/mcp`` (every :data:`MCP_READY_POLL_SECS`) until the ``pipeline``
+entry reports ``connected``, and only then proceeds. A stuck entry is STICKY
+— verified live against opencode v2.6.7: no passive recovery when the bus
+comes back, and a SAME-CONFIG replace-PUT provokes nothing. Each
+:data:`MCP_GATE_WINDOW_SECS` window that ends without ``connected`` therefore
+fires the revival lever (:func:`_force_reconnect` — ``POST
+/api/experimental/mcp/{name}/connect``, verified to force a fresh dial:
+``failed``/``disabled`` → ``connected`` in under a second, a safe no-op on a
+connected entry), at most :data:`MCP_GATE_LEVER_ATTEMPTS` times — and EVERY
+lever gets one full window of observation time (the default budget is
+windows x (levers + 1), ~90s: each re-dial gets a window to prove itself
+before the gate raises). NO status is a terminal refusal: ``needs_auth``/``disabled``
+ride the same cadence (the self-healing philosophy extends — a disconnected
+entry is re-connected; a genuine token mismatch survives the levers and is
+diagnosed at the end). Budget exhausted (~90s by default) →
+:class:`McpBusUnavailable` — LOUD, diagnosed (the observed status + the
+entry's error detail ride the message: ``needs_auth`` names the token mismatch,
+``failed``/``pending``/absent name the reachability/reconnect failure) — so a
+stage fails at provisioning with the diagnosis instead of burning its whole
+signal timeout on a reporting path that never existed. The gate runs on EVERY
+injection (provisioning, the pre-creation re-assert, a channel restart).
+
 **Failure contract** (enforced by :func:`ensure_mcp_servers`):
 
 - ``PAB_MCP_URL`` OR ``MCP_AUTH_TOKEN`` unset → LOUD, actionable error
@@ -65,20 +96,27 @@ stage without the bus cannot report at all, so provisioning must not proceed
   -> LOUD, actionable error: failing at provisioning beats a 2h
   ``AgentSignalTimeout`` (the node's normal failure path turns it into the
   stage_error escalation with the message as feedback).
-- PUT fails but ``pipeline`` present -> log + proceed (the tools are there).
+- PUT fails but ``pipeline`` present -> log + proceed TO THE READINESS GATE
+  (present is not available: the gate decides whether the entry is actually
+  CONNECTED).
 - Server unreachable (the re-check itself fails) -> loud failure (the node's
   normal failure path).
+- Readiness gate: the entry never reaches ``connected`` within the gate's
+  budget (windows x (levers + 1), ~90s by default) → :class:`McpBusUnavailable`
+  (loud, diagnosed — the same escalation shape as the missing-PUT failures).
 - ``codegraph`` entry failure -> logged only, NEVER fatal: a host without the
   binary degrades (the OpenCode spawn fails -> ``failed`` status -> sessions
   proceed without the tools; agents fall back to grep) — consistent with the
   repo's own ``opencode.json``, which ships the codegraph entry enabled
-  unconditionally.
+  unconditionally. The gate never applies to codegraph (same posture:
+  degraded, not broken).
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 log = logging.getLogger("plan_approve_build.opencode.mcp_config")
@@ -90,6 +128,208 @@ PIPELINE_SERVER = "pipeline"
 CODEGRAPH_SERVER = "codegraph"
 
 _URL_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
+
+# The readiness gate's cadence (module docstring): poll the registry every
+# MCP_READY_POLL_SECS; each MCP_GATE_WINDOW_SECS window that ends without the
+# pipeline entry ``connected`` fires the revival lever ONCE, at most
+# MCP_GATE_LEVER_ATTEMPTS times — and EVERY lever gets one full window of
+# observation time (the default budget is windows x (levers + 1): each
+# re-dial gets a window to prove itself before the gate raises). The default
+# total (~90s = 30x3) covers a stack restart's boot window (the pipeline MCP
+# container answers /health seconds after recreate; the entry's own dial takes
+# ~1-2s, observed) while staying far below any stage's signal timeout — a
+# gate failure is an immediate, diagnosed escalation, never a burn.
+#
+# The lever's shape is EMPIRICAL (live experiments against opencode v2.6.7,
+# tests/live): a ``failed`` entry is STICKY — the client does not recover
+# passively when the bus comes back, and a SAME-CONFIG replace-PUT is a
+# no-op (the connection state is untouched). ``POST
+# /api/experimental/mcp/{name}/connect`` forces a fresh dial: it revives
+# ``failed``/``disabled`` entries in under a second and is a safe no-op on a
+# connected entry. :func:`_force_reconnect` implements it — no fallback by
+# design (a build without the route degrades to the diagnosed gate timeout,
+# never a silent proceed).
+MCP_READY_POLL_SECS = 5.0
+MCP_GATE_WINDOW_SECS = 30.0
+MCP_GATE_LEVER_ATTEMPTS = 2
+
+
+class McpBusUnavailable(RuntimeError):
+    """The pipeline MCP reporting bus is not CONNECTED on an OpenCode server
+    (the readiness gate's verdict — registered is not available). Raised at
+    injection time with the diagnosis (observed status + the entry's error
+    detail) so the stage fails at provisioning with an actionable message
+    instead of burning its signal timeout on a reporting path that never
+    existed. Tagged ``error_class = "opencode"``: the escalation's "continue"
+    retries in a FRESH session — once the bus is back, the new catalog
+    resolves with the tools (a session's catalog never refreshes in place)."""
+
+    error_class = "opencode"
+
+
+def _entry_status(entry: Any) -> str | None:
+    """The connection status string inside one registry entry, tolerant of
+    the shapes the API has been seen with: ``{"status": {"status": "...",
+    "error": ...}}`` (opencode v2.6.x — the live-injection test's shape), a
+    bare ``{"status": "..."}`` string, or a bare string entry. ``None`` when
+    the entry carries no readable status (presence alone proves nothing —
+    the gate demands ``connected``)."""
+    if isinstance(entry, dict):
+        status = entry.get("status")
+        if isinstance(status, dict):
+            value = status.get("status")
+            return str(value) if value else None
+        if isinstance(status, str) and status:
+            return status
+        return None
+    if isinstance(entry, str) and entry:
+        return entry
+    return None
+
+
+def _entry_error(entry: Any) -> str | None:
+    """The entry's error/detail text (``status.error`` / ``status.message``)
+    when it carries one — the diagnosis rides the gate's failure message."""
+    if isinstance(entry, dict) and isinstance(entry.get("status"), dict):
+        status = entry["status"]
+        for key in ("error", "message"):
+            value = status.get(key)
+            if value:
+                return str(value)[:200]
+    return None
+
+
+def _pipeline_entry(listing: Any) -> tuple[str | None, Any]:
+    """``(status, entry)`` for the ``pipeline`` entry in a
+    ``list_mcp_servers`` payload — ``(None, None)`` when the entry is absent
+    or the shape carries no readable status. Tolerant of the two observed
+    listing shapes (a list of ``{name, status}`` entries — or bare strings —
+    and a name -> entry mapping; a ``servers`` sub-key is unwrapped first),
+    mirroring :func:`_server_names`."""
+    if isinstance(listing, dict):
+        inner = listing.get("servers")
+        if isinstance(inner, (dict, list)):
+            return _pipeline_entry(inner)
+        for key, value in listing.items():
+            if str(key) == PIPELINE_SERVER:
+                return _entry_status(value), value
+        return None, None
+    if isinstance(listing, list):
+        for item in listing:
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("id")
+                if str(name or "") == PIPELINE_SERVER:
+                    return _entry_status(item), item
+            elif isinstance(item, str) and item == PIPELINE_SERVER:
+                return None, item
+    return None, None
+
+
+def pipeline_connection(client: Any) -> tuple[bool, str | None, str | None]:
+    """``(usable, status, detail)`` for the ``pipeline`` entry on one OpenCode
+    server: ``usable`` is True ONLY at ``connected`` (the entry absent, or
+    ``pending``/``failed``/``needs_auth``/``disabled``, means the agent's
+    report calls cannot land). ``status``/``detail`` ride the caller's
+    diagnostics (the gate's failure message, the channel monitor's logs).
+    Raises when the registry itself is unreadable (the server is down) —
+    callers decide whether that is a blip (keep polling) or a failure."""
+    status, entry = _pipeline_entry(client.list_mcp_servers())
+    return status == "connected", status, _entry_error(entry)
+
+
+def _bus_diagnosis(status: str | None, detail: str | None, url: str) -> str:
+    """The gate failure's actionable message: the OBSERVED state (never a
+    generic timeout) — ``needs_auth`` is the token mismatch (the report's
+    "auth failures look identical to downtime"), the rest the
+    reachability/reconnect failure."""
+    if status == "needs_auth":
+        return (
+            "the pipeline MCP reporting bus is registered on the OpenCode "
+            "server but NOT connected after the readiness wait — status "
+            "'needs_auth': the bearer the runtime entry carries is being "
+            "rejected (HTTP 401 from the MCP host). The backend's "
+            "MCP_AUTH_TOKEN and the MCP service's token do not match — "
+            "align them (the same MCP_AUTH_TOKEN secret on both sides, "
+            "docker-compose / .env) and retry. A session created against "
+            "this state has no working reporting tools, so this fails here "
+            "instead of burning the stage's signal timeout."
+        )
+    observed = (
+        f"last observed status: {status!r}"
+        if status
+        else "the entry is absent from the server's registry"
+    )
+    extra = f" ({detail})" if detail else ""
+    return (
+        f"the pipeline MCP reporting bus is not connected on the OpenCode "
+        f"server after the readiness wait — {observed}{extra}. The server "
+        f"cannot reach the pipeline MCP host ({url}), or its MCP client gave "
+        f"up reconnecting: check that the pipeline MCP service is up (its "
+        f"/health answers unauthenticated) and that PAB_MCP_URL is reachable "
+        f"FROM the OpenCode server. A session created against this state "
+        f"cannot call its submit tools, so this fails here instead of "
+        f"burning the stage's signal timeout."
+    )
+
+
+def _force_reconnect(client: Any) -> None:
+    """The revival lever: make the OpenCode server RE-DIAL the pipeline MCP.
+
+    ``POST /api/experimental/mcp/pipeline/connect`` — verified live against
+    opencode v2.6.7: a ``failed`` entry never recovers on its own, and a
+    same-config replace-PUT leaves the connection state untouched, but
+    ``/connect`` forces a fresh dial (``failed``/``disabled`` → ``connected``
+    in under a second; a safe no-op on an already-connected entry). No
+    fallback by design — best effort only: a lever that fails (a build
+    without the route, a server blip) never masks the polling verdict (the
+    gate's deadline decides)."""
+    try:
+        client.connect_mcp_server(PIPELINE_SERVER)
+        log.info(
+            "pipeline MCP not connected — forced a fresh connection "
+            "(POST /api/experimental/mcp/pipeline/connect)"
+        )
+    except Exception as exc:  # noqa: BLE001 — the polling verdict stands
+        log.warning(
+            "pipeline MCP revival failed (%s) — the wait continues on the "
+            "polling verdict",
+            exc,
+        )
+
+
+def _wait_pipeline_ready(client: Any, *, url: str, timeout: float) -> None:
+    """The readiness gate: poll ``GET /api/mcp`` until the ``pipeline`` entry
+    reports ``connected`` (see the module docstring — registered is not
+    available). The cadence: a read every :data:`MCP_READY_POLL_SECS`; each
+    :data:`MCP_GATE_WINDOW_SECS` window that ends without ``connected`` fires
+    the revival lever (:func:`_force_reconnect` — a ``failed`` entry is
+    sticky and passive reading can never heal it, verified live) at most
+    :data:`MCP_GATE_LEVER_ATTEMPTS` times — every lever gets one full window
+    of observation time. NO status is terminal: ``needs_auth``/``disabled``
+    ride the same cadence (a disconnected entry is re-connected; a genuine
+    token mismatch survives the levers and is diagnosed at the end). Raises
+    :class:`McpBusUnavailable` (the diagnosis: the last observed status +
+    the entry's error detail + the host URL) when ``timeout`` expires
+    without ``connected``."""
+    started = time.monotonic()
+    deadline = started + max(0.0, float(timeout))
+    next_lever = started + MCP_GATE_WINDOW_SECS
+    levers = 0
+    while True:
+        try:
+            usable, status, detail = pipeline_connection(client)
+        except Exception as exc:  # noqa: BLE001 — a registry blip is not yet a verdict
+            usable, status, detail = False, None, f"registry read failed: {exc}"
+        if usable:
+            return
+        now = time.monotonic()
+        if now >= next_lever and levers < MCP_GATE_LEVER_ATTEMPTS:
+            _force_reconnect(client)
+            levers += 1
+            next_lever += MCP_GATE_WINDOW_SECS
+        if time.monotonic() >= deadline:
+            raise McpBusUnavailable(_bus_diagnosis(status, detail, url))
+        time.sleep(min(MCP_READY_POLL_SECS, max(0.0, deadline - time.monotonic())))
 
 
 def pipeline_config(url: str, token: str) -> dict:
@@ -156,12 +396,22 @@ def _pipeline_registered(client: Any) -> bool:
     return PIPELINE_SERVER in _server_names(client.list_mcp_servers())
 
 
-def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None = None) -> str:
+def ensure_mcp_servers(
+    client: Any,
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    ready_timeout: float | None = None,
+) -> str:
     """Inject the agent toolchain (``pipeline`` + ``codegraph``) into one
     OpenCode server — called at the TOP of every ``ensure_worktree`` (before
     the already-set-up early returns, deliberately: mid-issue restarts,
     config drift, and reinstalls heal at the next node — a resumed agent
-    re-gets its tools with zero operator action).
+    re-gets its tools with zero operator action), and again immediately
+    before every FRESH agent session is created (the pre-creation re-assert —
+    :func:`plan_approve_build.nodes.agents.run_stage_agent`: the session's
+    catalog resolves at creation, so it must resolve against a
+    verified-CONNECTED entry).
 
     ``url`` is ``PAB_MCP_URL`` and ``token`` is ``MCP_AUTH_TOKEN`` — both the
     backend's environment: the URL is the address the OpenCode servers use
@@ -173,6 +423,15 @@ def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None
     fails here instead of running agents that cannot report. PUT-per-call =
     replace semantics: the current env values are re-asserted every issue,
     so a changed URL or a rotated token converges at the next run.
+
+    After the pipeline entry lands, the READINESS GATE runs before the
+    codegraph PUT (a failing pipeline gate must not waste the codegraph PUT,
+    same shape as the absent-entry ladder): :func:`_wait_pipeline_ready`
+    polls until the entry reports ``connected`` — registered is not
+    available (module docstring) — and raises :class:`McpBusUnavailable`
+    with the diagnosis when it never does. ``ready_timeout`` overrides the
+    gate's budget (seconds; the test seam — ``None`` = the full cadence:
+    windows x (levers + 1), ~90s by default).
 
     Returns a short outcome string for the provisioning log (the failure
     contract above decides what raises and what only warns).
@@ -208,9 +467,9 @@ def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None
             f"OpenCode servers use to reach the pipeline MCP host "
             f"(e.g. http://<stack-host>:2027/mcp) — got: {url!r}"
         )
+    pre_existing = False
     try:
         client.add_mcp_server(PIPELINE_SERVER, pipeline_config(url, token))
-        outcomes.append(PIPELINE_SERVER)
     except Exception as exc:  # noqa: BLE001 — the contract decides below
         try:
             present = _pipeline_registered(client)
@@ -234,10 +493,29 @@ def ensure_mcp_servers(client: Any, *, url: str | None = None, token: str | None
             ) from exc
         log.warning(
             "pipeline MCP injection failed (%s) but the entry is already "
-            "registered — proceeding",
+            "registered — the readiness gate decides whether it is "
+            "CONNECTED",
             exc,
         )
-        outcomes.append(f"{PIPELINE_SERVER} (pre-existing)")
+        pre_existing = True
+
+    # The readiness gate — registered is not available (module docstring).
+    # It runs BEFORE the codegraph PUT: a pipeline gate failure must not
+    # waste the codegraph PUT, the same shape as the absent-entry ladder.
+    _wait_pipeline_ready(
+        client,
+        url=url,
+        timeout=(
+            MCP_GATE_WINDOW_SECS * (MCP_GATE_LEVER_ATTEMPTS + 1)
+            if ready_timeout is None
+            else max(0.0, float(ready_timeout))
+        ),
+    )
+    outcomes.append(
+        f"{PIPELINE_SERVER} (pre-existing, connected)"
+        if pre_existing
+        else f"{PIPELINE_SERVER} (connected)"
+    )
 
     try:
         client.add_mcp_server(CODEGRAPH_SERVER, codegraph_config())

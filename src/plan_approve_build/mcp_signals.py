@@ -111,6 +111,19 @@ def event_channel(thread_id: str) -> str:
 CHUNK_SECS = 1.0
 FALLBACK_CHUNKS = 2
 
+# In-wait channel-monitor cadence (nodes/agents.py:_ChannelMonitor): while an
+# agent stage waits for its signal, the wait loop re-checks the REPORTING
+# CHANNEL on this cadence — the session's active status first
+# (GET /api/session/active), and the pipeline MCP's connection status only
+# when the session sits IDLE without a report on file (GET /api/mcp: dead ->
+# the session is replaced; healthy -> the idle agent is nudged to report).
+# 60s against a 2h stage budget is ample: the monitor only ever acts on idle
+# states (a stable shape — an idle session does not wake itself), so the
+# cadence bounds reaction latency, never correctness; report landing stays
+# poke-driven (the loop reads the signal before every tick). Injectable via
+# the services' ``monitor_interval_secs`` (the signal_chunk_secs precedent).
+MONITOR_INTERVAL_SECS = 60.0
+
 
 def poke_message(status: str, stage_key: str | None = None) -> dict[str, Any]:
     """The poke published alongside a store marker: ``{status, stage_key,

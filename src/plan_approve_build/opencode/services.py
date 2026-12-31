@@ -37,6 +37,7 @@ from plan_approve_build.mcp_signals import (
     CHUNK_SECS,
     EVENTS_NS,
     FALLBACK_CHUNKS,
+    MONITOR_INTERVAL_SECS,
     REGISTRY_NS,
     SIGNALS_NS,
 )
@@ -138,6 +139,13 @@ class PipelineServices:
     # ``signal_fallback_chunks`` idle windows. Injectable for tests.
     signal_chunk_secs: float = CHUNK_SECS
     signal_fallback_chunks: int = FALLBACK_CHUNKS
+    # In-wait channel-monitor cadence (nodes/agents.py:_ChannelMonitor): how
+    # often a waiting agent stage re-checks the reporting channel (the
+    # session's active status; the pipeline MCP's connection status only when
+    # the session sits idle without a report). 0 = every iteration (the test
+    # seam — an explicit None/malformed value falls back to the default; a
+    # 0.0 is honored). Injectable for tests, like the pacing fields above.
+    monitor_interval_secs: float = MONITOR_INTERVAL_SECS
     # The Redis event bus (wake-up pokes — mcp_signals.event_channel):
     # ``redis_url`` (env REDIS_URL; the API container already carries it for
     # Aegra's broker) builds a lazy sync client; ``redis`` is an injected

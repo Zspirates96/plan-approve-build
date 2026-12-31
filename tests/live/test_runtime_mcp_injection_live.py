@@ -49,7 +49,11 @@ import uvicorn
 
 from plan_approve_build.mcp_server import StoreClient, build_app
 from plan_approve_build.opencode.client import OpenCodeClient
-from plan_approve_build.opencode.mcp_config import ensure_mcp_servers
+from plan_approve_build.opencode.mcp_config import (
+    McpBusUnavailable,
+    ensure_mcp_servers,
+    pipeline_config,
+)
 
 OPENCODE = shutil.which("opencode")
 CODEGRAPH = shutil.which("codegraph")
@@ -169,9 +173,12 @@ def _wait_for_statuses(
     )
 
 
-def _start_mcp(token: str) -> tuple[str, uvicorn.Server, threading.Thread]:
-    """Start one real pipeline MCP app on a free port."""
-    port = _free_port()
+def _start_mcp(token: str, port: int | None = None) -> tuple[str, uvicorn.Server, threading.Thread]:
+    """Start one real pipeline MCP app — on ``port`` when given (the
+    incident-shape test revives the bus on the SAME address the injected
+    entry carries), on a free port otherwise."""
+    if port is None:
+        port = _free_port()
     # The handshake does not read the store; the unreachable Aegra URL makes
     # accidental tool calls fail loudly instead of touching a real stack.
     app = build_app(StoreClient("http://127.0.0.1:1"), token)
@@ -188,6 +195,12 @@ def _start_mcp(token: str) -> tuple[str, uvicorn.Server, threading.Thread]:
         description="pipeline MCP health route",
     )
     return url, server, thread
+
+
+def _stop_mcp(server: uvicorn.Server, thread: threading.Thread) -> None:
+    """Stop one pipeline MCP app (the fixture's teardown, reusable)."""
+    server.should_exit = True
+    thread.join(timeout=10)
 
 
 @pytest.fixture
@@ -262,6 +275,11 @@ def runtime_stack():
                 "token": token,
                 "root": root,
                 "process": proc,
+                # The PRIMARY pipeline MCP app's handles — the incident-shape
+                # test stops and revives it (the fixture's teardown stops the
+                # same handles: idempotent for an already-stopped server).
+                "mcp_server": mcp_server,
+                "mcp_thread": mcp_thread,
             }
         finally:
             _stop(proc)
@@ -325,4 +343,117 @@ def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
         # any other file beneath the isolated ephemeral root.
         _assert_no_token_on_disk(runtime_stack["root"], runtime_stack["token"])
     finally:
+        client.close()
+
+
+def test_readiness_gate_sees_a_dead_bus_and_converges_after_revival(runtime_stack):
+    """The thread-3 incident shape against the REAL pair: the pipeline MCP
+    is DOWN while the node injects — the connection attempt fails, the
+    readiness gate refuses the dead bus (loud, diagnosed — never a silent
+    proceed), and reviving the bus on the SAME address converges the failed
+    entry back through a plain re-injection.
+
+    What each step proves:
+
+    1. Bus down AT injection time (the deploy-blip / container-recreate
+       shape — the post-mortem's exact situation): the first connection
+       attempt hits a dead host, the registry degrades off ``connected``,
+       and :func:`ensure_mcp_servers` raises :class:`McpBusUnavailable`
+       carrying the OBSERVED status + the host URL — the diagnosis the
+       operator gets instead of a stage burning its signal timeout.
+    2. Revived bus on the SAME address (the container comes back — the
+       entry's config never changes) + the SAME-config re-injection: the
+       gate's ``/connect`` lever (fires at the first window end — passive
+       reading can NEVER heal a failed entry, and a same-config replace-PUT
+       provokes nothing, both verified live) converges the FAILED entry
+       back to ``connected``. This is the post-mortem's open question
+       answered empirically: does the forced re-dial revive a FAILED entry?
+       The recycle loop's gated re-assert (and the operator's next-issue
+       re-injection) ride on the answer — if this ever fails, the lever is
+       dead and the restart path needs a stronger revival.
+
+    NOTE (empirical, v2.6.7): killing an ESTABLISHED connection leaves the
+    registry optimistically ``connected`` — a silent death is NOT visible
+    in the status (no attempt happens until a tool call rides the dead
+    connection). The gate + the monitor key on the attempt-failure shape
+    (the post-mortem's); the silent-death residual is documented in
+    docs/setup.md, not testable here without an LLM in the loop.
+    """
+    client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
+    url = runtime_stack["pipeline_url"]
+    token = runtime_stack["token"]
+    revived_server = None
+    revived_thread = None
+    try:
+        # 1. Kill the bus BEFORE the injection lands: the connection attempt
+        #    hits a dead host, the gate refuses with the diagnosis.
+        _stop_mcp(runtime_stack["mcp_server"], runtime_stack["mcp_thread"])
+        with pytest.raises(McpBusUnavailable) as excinfo:
+            ensure_mcp_servers(client, url=url, token=token, ready_timeout=1.0)
+        message = str(excinfo.value)
+        assert "not connected" in message
+        assert "last observed status" in message
+        assert url in message
+
+        # 2. Revive the bus on the SAME address (the port the injected entry
+        #    carries) and re-inject with the SAME config: the gate's /connect
+        #    lever (first window end, t≈30 — the 60s budget gives the
+        #    re-dial's convergence room to be observed) must converge the
+        #    failed entry back to connected.
+        port = int(url.rsplit(":", 1)[1].split("/")[0])
+        revived_url, revived_server, revived_thread = _start_mcp(token, port)
+        assert revived_url == url  # the entry's address never changed
+        outcome = ensure_mcp_servers(client, url=url, token=token, ready_timeout=60.0)
+        assert "connected" in outcome
+    finally:
+        if revived_server is not None:
+            _stop_mcp(revived_server, revived_thread)
+        client.close()
+
+
+def test_connect_route_revives_a_failed_entry(runtime_stack):
+    """The lever's empirical basis, pinned against the REAL pair: the gate's
+    revival route ``POST /api/experimental/mcp/{name}/connect`` forces a
+    fresh dial of the entry AS REGISTERED.
+
+    What each step proves (all verified empirically against v2.6.7 before
+    the lever shipped — this test keeps them pinned):
+
+    1. A dead bus at injection makes the entry ``failed`` (the dial dies;
+       the registry tells the truth about ATTEMPT failures).
+    2. Reviving the bus on the SAME address does NOT heal the entry
+       passively (stickiness — the client never re-dials on its own).
+    3. ``/connect`` converges the failed entry to ``connected`` without
+       touching the registration (the config never changes — the lever's
+       whole point: force the dial, keep the entry).
+    """
+    client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
+    url = runtime_stack["pipeline_url"]
+    token = runtime_stack["token"]
+    revived_server = None
+    revived_thread = None
+    try:
+        # 1. Dead bus at injection -> the entry fails.
+        _stop_mcp(runtime_stack["mcp_server"], runtime_stack["mcp_thread"])
+        client.add_mcp_server("pipeline", pipeline_config(url, token))
+        _wait_for_statuses(client, {"pipeline": "failed"}, timeout=15.0)
+
+        # 2. Revive on the SAME address: passive recovery must NOT happen.
+        port = int(url.rsplit(":", 1)[1].split("/")[0])
+        _url, revived_server, revived_thread = _start_mcp(token, port)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            statuses = _status_by_name(client)
+            assert statuses.get("pipeline", {}).get("status") == "failed", (
+                f"the failed entry recovered PASSIVELY — stickiness is gone "
+                f"and the lever's premise changed: {statuses!r}"
+            )
+            time.sleep(0.25)
+
+        # 3. The lever: /connect forces the fresh dial -> connected.
+        client.connect_mcp_server("pipeline")
+        _wait_for_statuses(client, {"pipeline": "connected"}, timeout=15.0)
+    finally:
+        if revived_server is not None:
+            _stop_mcp(revived_server, revived_thread)
         client.close()

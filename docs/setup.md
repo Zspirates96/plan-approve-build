@@ -188,24 +188,62 @@ re-asserts the current token).
 
 Failure modes:
 
-- **Injection fails with the reporting bus ABSENT**: provisioning fails
-  LOUDLY at the node with actionable guidance (check the server
-  URL/password — `opencode serve` prints a new one on every restart — and
-  that the pipeline MCP host is reachable). Failing early at provisioning
-  replaces the old silent 2h `AgentSignalTimeout` for a missing
-  registration. Injection fails but the entry is ALREADY registered (drift,
-  reinstall): logged, the run proceeds.
-- **`PAB_MCP_URL` or `MCP_AUTH_TOKEN` unset on the backend**: provisioning
-  fails LOUDLY at the node (`RuntimeError` naming the variable, before any
-  MCP PUT) — the runtime entry cannot carry the reporting bus without both,
-  so the stage escalates with actionable guidance instead of running agents
-  that cannot report. Set both where the API service runs and restart.
+- **The bus is DOWN when a node injects** (the deploy-blip shape —
+  `docker compose up -d --build` recreates the `pipeline_mcp` container):
+  the entry's connection attempt dies and the injection's **readiness
+  gate** refuses to proceed — a 204 from the registry PUT proves the ENTRY
+  landed, never that the OpenCode server is CONNECTED to the bus, so the
+  injector now polls `GET /api/mcp` until the entry reports `connected`
+  (5s poll; each 30s window that ends without `connected` fires the
+  revival lever — `POST /api/experimental/mcp/pipeline/connect` — at most
+  twice, and every lever gets one full window of observation time: ~90s
+  total) before any session is
+  created (and again immediately before every fresh session's create — the
+  pre-creation re-assert, because a session's tool catalog is snapshotted
+  at creation and never refreshes). Budget exhausted → the node fails
+  LOUDLY at provisioning with the observed status + the bus URL. Failing
+  early there replaces the old silent 2h `AgentSignalTimeout` a missing or
+  dead registration used to cause. Injection fails but the entry is ALREADY
+  connected: logged, the gate passes, the run proceeds. **Empirical notes
+  (opencode v2.6.7, verified live)**: a stuck entry is STICKY — no passive
+  recovery when the bus comes back, and a same-config replace-PUT provokes
+  NOTHING; what forces a fresh dial is `POST .../connect` (the lever: it
+  revives `failed`/`disabled` entries in under a second and is a safe no-op
+  on a connected one — no fallback by design: a build without the route
+  degrades to the diagnosed gate timeout, never a silent proceed).
+- **The bus dies WHILE a stage waits** (the channel monitor): the session's
+  catalog can never heal in place — a wait whose reporting bus is dead
+  cannot report at all. So every waiting agent stage runs a monitor (60s
+  tick): session ACTIVE → nothing to decide; session IDLE without a report
+  → it checks the registry: bus dead (absent / `failed` / `pending`) → the
+  stage REPLACES the session at once (discard, gated re-assert, fresh
+  session, the FULL brief re-sent under a recycle note) and keeps waiting
+  on the ORIGINAL deadline — restarts consume the budget, never reset it;
+  bus connected but the agent silent → a short corrective nudge
+  ("report via your MCP tool"), uncapped — the deadline is the bound. The
+  escalation's timeout message carries the verdict counts ("nudged Nx … /
+  restarted the session Nx …"), never a bare "did not report".
+- **The entry lands `needs_auth` or `disabled`**: not terminal — they ride
+  the gate's same cadence (the levers get their attempts; the
+  self-healing philosophy extends: a disconnected entry is re-connected,
+  and `/connect` verifiably revives `disabled`). A genuine token mismatch
+  (`needs_auth`) survives the re-dials — the 401ing host re-dials into the
+  same rejection — and the final raise NAMES it, so "auth failures look
+  identical to downtime" never costs the diagnosis.
+- **Redeploying mid-issue** (`docker compose up -d --build`): compose
+  recreates `pipeline_mcp` — the OpenCode servers' live connection to it
+  dies. A blip BETWEEN issues costs nothing (the next injection's gate
+  converges the entry against the revived host); DURING a wait, the
+  monitor catches it — IF the registry degrades (a failed entry → session
+  replacement, above). One residual stays: v2.6.7 can leave the status
+  optimistically `connected` after a PASSIVE death (no reconnect attempt
+  rides the dead connection), and a registry read cannot see through that —
+  the detector there is the agent's own failing tool calls; the nudges keep
+  exposing it and the deadline bounds the damage.
 - **An interactive OpenCode session the pipeline never provisioned** (no
   injection ran for it): its agents cannot call the tools — a stage waits to
   its timeout and escalates with a message pointing at `opencode mcp list`.
   It never completes silently.
-- **The MCP service is down**: tool calls answer with a retryable error the
-  agent sees; the stage escalates on its timeout.
 - **The bus is mandatory**: agent stages fail loudly when the signal bus is
   not configured — there is no fallback to reading the last message.
 - **Redis (the wake-up layer) is down or unconfigured**: everything degrades
