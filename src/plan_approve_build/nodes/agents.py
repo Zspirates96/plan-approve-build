@@ -111,6 +111,7 @@ from plan_approve_build.opencode.github import GitHubApiError
 from plan_approve_build.opencode.mcp_config import (
     CODEGRAPH_SERVER,
     PIPELINE_SERVER,
+    PLAYWRIGHT_SERVER,
     ensure_mcp_servers,
     pipeline_connection,
 )
@@ -988,19 +989,23 @@ def _inject_toolchain(services: Any, role: str, *, why: str, location: str) -> s
     (the worktree directory the agent session runs in — the runtime MCP
     registry is LOCATION-scoped, so the injection AND its readiness gate must
     target the session's location, never the server's default): the
-    ``pipeline`` + ``codegraph`` injection AND its gate (:func:`
-    plan_approve_build.opencode.mcp_config.ensure_mcp_servers` — registered is
-    not available). The env pair is read here exactly as provisioning reads it
-    (:func:`ensure_worktree`): the backend's OWN ``PAB_MCP_URL`` /
-    ``MCP_AUTH_TOKEN``. Raises through the injection's failure contract
-    (:class:`~plan_approve_build.opencode.mcp_config.McpBusUnavailable` when
-    the bus never reaches ``connected`` within the gate's budget) — the
-    caller's node fails loudly with the diagnosis (observed status + location)
-    instead of creating a session that cannot report."""
+    ``pipeline`` + ``codegraph`` + ``playwright`` injection AND its gate
+    (:func:`plan_approve_build.opencode.mcp_config.ensure_mcp_servers` —
+    registered is not available). The env triple is read here exactly as
+    provisioning reads it (:func:`ensure_worktree`): the backend's OWN
+    ``PAB_MCP_URL`` / ``MCP_AUTH_TOKEN`` / ``PAB_PLAYWRIGHT_MCP_URL``. Raises
+    through the injection's failure contract (:class:`
+    plan_approve_build.opencode.mcp_config.McpBusUnavailable` when the bus
+    never reaches ``connected`` within the gate's budget) — the caller's node
+    fails loudly with the diagnosis (observed status + location) instead of
+    creating a session that cannot report. Playwright is best effort: a
+    missing/invalid/unreachable URL never raises (only ``pipeline`` is
+    mandatory)."""
     outcome = ensure_mcp_servers(
         services.client_for(role),
         url=os.environ.get("PAB_MCP_URL"),
         token=os.environ.get("MCP_AUTH_TOKEN"),
+        playwright_url=os.environ.get("PAB_PLAYWRIGHT_MCP_URL"),
         location=location,
     )
     log.info("agent toolchain (%s — %s @ %s): %s", role, why, location, outcome)
@@ -2006,7 +2011,7 @@ def ensure_worktree(
     the branch selections (:func:`normalize_branch_selections` — an empty
     base/target gets the detected default, main/master; the fields are ALWAYS
     non-empty downstream), and ensuring the server's AGENT TOOLCHAIN (the
-    ``pipeline`` + ``codegraph`` MCP entries, :func:`
+    ``pipeline`` + ``codegraph`` + ``playwright`` MCP entries, :func:`
     plan_approve_build.opencode.mcp_config.ensure_mcp_servers` — injected at
     EVERY call AFTER the worktree is resolved, scoped to the worktree's
     LOCATION (the runtime MCP registry is location-scoped: the entry must land
@@ -2279,11 +2284,11 @@ def _remove_worktree(
 
 def _sweep_worktree_mcp(services: Any, role: str, directory: str) -> None:
     """Delete a torn-down worktree's runtime MCP entries (``pipeline`` +
-    ``codegraph``) from its LOCATION's runtime set — hygiene on worktree
-    teardown (:func:`cleanup_worktrees`).
+    ``codegraph`` + ``playwright``) from its LOCATION's runtime set — hygiene
+    on worktree teardown (:func:`cleanup_worktrees`).
 
     The injection (:func:`~plan_approve_build.opencode.mcp_config.ensure_mcp_servers`)
-    adds both entries to the worktree's location-scoped runtime set and
+    adds all three entries to the worktree's location-scoped runtime set and
     NOTHING else removes them, so a deleted worktree would otherwise orphan
     its entries forever (a long-lived server accrues one set per issue's
     worktree). Best effort by contract — every delete is wrapped and a
@@ -2298,7 +2303,7 @@ def _sweep_worktree_mcp(services: Any, role: str, directory: str) -> None:
         client = services.client_for(role)
     except Exception:  # noqa: BLE001 — no server / missing registration: nothing to sweep
         return
-    for name in (PIPELINE_SERVER, CODEGRAPH_SERVER):
+    for name in (PIPELINE_SERVER, CODEGRAPH_SERVER, PLAYWRIGHT_SERVER):
         try:
             client.remove_mcp_server(name, location=directory)
         except Exception:  # noqa: BLE001 — hygiene only; the teardown decides
@@ -2334,10 +2339,10 @@ def cleanup_worktrees(services: Any, state: PipelineState) -> tuple[dict, str]:
             continue
         # Sweep the worktree's runtime MCP entries FIRST (while the location
         # still resolves) — hygiene: the injection added pipeline + codegraph
-        # to this worktree's location-scoped runtime set and NOTHING else
-        # removes them, so a torn-down worktree would orphan them forever.
-        # Best effort — never blocks the teardown (a swept-but-present
-        # worktree re-heals at the next ensure_worktree).
+        # + playwright to this worktree's location-scoped runtime set and
+        # NOTHING else removes them, so a torn-down worktree would orphan
+        # them forever. Best effort — never blocks the teardown (a
+        # swept-but-present worktree re-heals at the next ensure_worktree).
         _sweep_worktree_mcp(services, role, str(state[field]))
         ok, error = _remove_worktree(services, role, state, field)
         if ok:

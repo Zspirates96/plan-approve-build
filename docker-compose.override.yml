@@ -70,3 +70,33 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+
+  # Playwright MCP server — the browser-automation tool every agent session
+  # gets (issue playwright-mcp-3): unlike CodeGraph (a LOCAL binary each
+  # OpenCode server spawns) this runs ONCE on the machine hosting the PAB
+  # stack and every managed session connects to it REMOTELY. The backend
+  # injects a remote ``playwright`` entry into each worktree's runtime MCP set
+  # at provisioning; PAB_PLAYWRIGHT_MCP_URL (root .env) is the address the
+  # OpenCode servers use to reach it. The official image's ENTRYPOINT already
+  # runs ``node /app/cli.js --headless --browser chromium --no-sandbox``; the
+  # command below appends the HTTP-transport flags. ``--headless`` and the
+  # wildcard host allowance (``--allowed-hosts=*``) are REQUIRED (issue
+  # constraint); ``--isolated`` keeps concurrent PAB sessions off one shared
+  # persistent browser profile. The wildcard allow + no auth are
+  # controlled-network conveniences, NOT a security boundary — restrict
+  # exposure with firewall/network policy (docs/setup.md).
+  playwright_mcp:
+    image: mcr.microsoft.com/playwright/mcp:latest
+    container_name: plan_approve_build-playwright-mcp
+    restart: unless-stopped
+    command:
+      - "--headless"
+      - "--browser=chromium"
+      - "--port=8931"
+      - "--host=0.0.0.0"
+      - "--allowed-hosts=*"
+      - "--isolated"
+    ports:
+      # Host port from PLAYWRIGHT_MCP_PORT (default 2028) -> the container's
+      # 8931 listener. PAB_PLAYWRIGHT_MCP_URL points at this host port.
+      - "${PLAYWRIGHT_MCP_PORT:-2028}:8931"

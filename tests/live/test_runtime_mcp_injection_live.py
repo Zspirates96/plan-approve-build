@@ -40,6 +40,15 @@ It lives under ``tests/live`` and is therefore skipped by the unit suite. Set
 ``PAB_LIVE=1`` and boot the documented stack when running the complete live
 collection; this module itself needs only the locally installed OpenCode and
 codegraph binaries and creates all of its own ephemeral state.
+
+The Playwright case (``test_runtime_injection_connects_playwright``) is
+ADDITIVE and OPTIONAL: it boots an ephemeral REAL ``@playwright/mcp`` process
+(same headless / wildcard-host intent as production's ``playwright_mcp``
+compose service, bound to a loopback test port) and proves the production
+injector's remote ``playwright`` entry completes a real MCP handshake and stays
+location-scoped. It needs ``npx`` to fetch the package on the fly; when npx (or
+the package/browser) is unavailable that one case SKIPS — the
+Pipeline/CodeGraph coverage is unaffected.
 """
 
 from __future__ import annotations
@@ -68,6 +77,10 @@ from plan_approve_build.opencode.mcp_config import (
 
 OPENCODE = shutil.which("opencode")
 CODEGRAPH = shutil.which("codegraph")
+# The Playwright live probe fetches @playwright/mcp on the fly through npx —
+# OPTIONAL: when npx (or the package/browser) is unavailable the Playwright
+# case alone skips; the Pipeline/CodeGraph coverage stands on its own.
+NPX = shutil.which("npx")
 
 pytestmark = [
     pytest.mark.skipif(OPENCODE is None, reason="opencode binary not available"),
@@ -336,6 +349,113 @@ def runtime_stack():
                 server.should_exit = True
                 thread.join(timeout=10)
             shutil.rmtree(worktree, ignore_errors=True)
+
+
+@pytest.fixture
+def playwright_mcp():
+    """An ephemeral REAL Playwright MCP process — the same headless /
+    wildcard-host intent as production's ``playwright_mcp`` compose service,
+    bound to a LOOPBACK test port (production binds 0.0.0.0; the probe only
+    needs the OpenCode server's dial to succeed). Yields its ``/mcp`` URL.
+
+    Two ENVIRONMENTAL skips, never a hard failure (the probe is additive —
+    the Pipeline/CodeGraph live coverage stands on its own): no ``npx`` to
+    fetch ``@playwright/mcp`` on the fly, or the server not coming up within
+    the wait (a cold npx fetch, a missing browser)."""
+    if NPX is None:
+        pytest.skip(
+            "npx not available — the Playwright MCP live probe fetches "
+            "@playwright/mcp on the fly",
+            pytrace=False,
+        )
+    port = _free_port()
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        [
+            NPX,
+            "@playwright/mcp@latest",
+            "--headless",
+            "--browser=chromium",
+            f"--port={port}",
+            "--host=127.0.0.1",
+            "--allowed-hosts=*",
+            "--isolated",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+    )
+    url = f"http://127.0.0.1:{port}/mcp"
+    try:
+        deadline = time.monotonic() + 90.0
+        port_open = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break  # the process exited (fetch/browser failure) — skip
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    port_open = True
+                    break
+            except OSError:
+                time.sleep(0.2)
+        if not port_open:
+            pytest.skip(
+                "the Playwright MCP process did not come up within the wait "
+                "(cold npx fetch or missing browser) — skipping the Playwright "
+                "live probe; the Pipeline/CodeGraph coverage stands on its own",
+                pytrace=False,
+            )
+        yield url
+    finally:
+        _stop(proc)
+
+
+@pytest.mark.skipif(NPX is None, reason="npx not available — the Playwright MCP live probe fetches @playwright/mcp on the fly")
+def test_runtime_injection_connects_playwright(runtime_stack, playwright_mcp):
+    """The Playwright entry rides the SAME production injector and reaches a
+    REAL headless Playwright MCP service: the worktree-scoped entry becomes
+    ``connected`` (the OpenCode server completed the MCP handshake against the
+    live service), and the server's DEFAULT registry stays free of it (the
+    location-scoping the sessions depend on).
+
+    Playwright is best effort in production (a missing URL / an unreachable
+    service only warns — the agents degrade to non-browser probes), but a
+    correctly-configured stack injects it. The URL rides ``playwright_url``
+    exactly as production passes the backend's ``PAB_PLAYWRIGHT_MCP_URL``.
+    """
+    client = OpenCodeClient(runtime_stack["url"], runtime_stack["password"])
+    location = runtime_stack["worktree"]
+    try:
+        outcome = ensure_mcp_servers(
+            client,
+            url=runtime_stack["pipeline_url"],
+            token=runtime_stack["token"],
+            playwright_url=playwright_mcp,
+            location=location,
+        )
+        assert "pipeline" in outcome
+        assert "playwright" in outcome
+        statuses = _wait_for_statuses(
+            client,
+            {"pipeline": "connected", "playwright": "connected"},
+            location=location,
+        )
+        assert statuses["playwright"].get("status") == "connected", statuses
+        # Location scoping: the DEFAULT (unscoped) registry never sees the
+        # entries — they exist only where the sessions resolve them.
+        default_names = _unscoped_names(
+            runtime_stack["url"], runtime_stack["password"]
+        )
+        assert "playwright" not in default_names, (
+            "the injected playwright entry leaked into the server's DEFAULT "
+            f"location — sessions in {location!r} would not resolve it: "
+            f"{default_names!r}"
+        )
+    finally:
+        client.close()
 
 
 def test_runtime_injection_connects_pipeline_and_codegraph(runtime_stack):
