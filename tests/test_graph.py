@@ -25,7 +25,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from mock_opencode import FakeStore as _FakeStore
-from mock_opencode import mock_services
+from mock_opencode import mock_services, model_load_holders, seed_model_load_holder
 from plan_approve_build.graph import build_graph
 from plan_approve_build.mcp_signals import WAITING_KEY, waiting_payload
 from plan_approve_build.nodes.agents import (
@@ -2395,9 +2395,10 @@ def test_session_recreated_when_resolved_model_changes():
     """OpenCode pins a session's model at creation and ignores model patches,
     so when the resolved model changes the retry recreates the session on the
     new model instead of resuming the stale one. Same model -> resume as
-    before. With the "auto" sentinel the resolution is load-driven: a stable
-    load resolves the same model (plain resume); a shifted load (a foreign
-    session occupies the busy model) moves the choice — and recreates."""
+    before. With the "auto" sentinel the resolution is load-driven (the
+    internal holder table): a stable load resolves the same model (plain
+    resume); a shifted load (another run holds the busy model) moves the
+    choice — and recreates."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/model-a", "opencode/model-b"]
     config = PipelineConfig.model_validate(
@@ -2430,16 +2431,13 @@ def test_session_recreated_when_resolved_model_changes():
     assert resumed.startswith("You are being re-run")
     assert "PLANNING stage" not in resumed
 
-    # The load shifts: model-a gets a foreign running session -> the retry's
-    # auto resolution lands on model-b (the only idle one) and the stale
-    # session is replaced on the new model.
-    mock.sessions["ses_busy_a"] = {
-        "prompts": [],
-        "responses": [],
-        "env": {},
-        "model": {"providerID": "opencode", "id": "model-a"},
-    }
-    mock.mark_running("ses_busy_a")
+    # The load shifts: another run now holds model-a (seeded into the internal
+    # table — the resolver's load source; a retry does NOT re-sync OpenCode) ->
+    # the retry's auto resolution lands on model-b (the only idle one) and the
+    # stale session is replaced on the new model.
+    seed_model_load_holder(
+        services.store, "opencode/model-a", thread_id="tid-other", stage_key="plan"
+    )
     result = g.invoke(
         Command(resume={"action": "reject", "note": "redo", "reject_target": "plan"}),
         cfg,
@@ -6276,6 +6274,156 @@ def test_channel_down_is_the_opencode_error_class():
 
     assert McpChannelDown.error_class == "opencode"
     assert _error_class(McpChannelDown("bus down")) == "opencode"
+
+
+# --------------------------------------------------------------------------
+# The internal model-load table at node level: the ACQUIRE on run start,
+# the RELEASE safety net on EVERY wait-loop exit, the retry's idempotent
+# re-acquire, and the registry's model stamp (what the MCP server's release
+# reads to pick the right holder).
+# --------------------------------------------------------------------------
+
+
+class _LoadSpyStore:
+    """Delegates every store call; records every WRITE against the
+    model-load namespace as ``(op, namespace, key)`` on ``events`` (and
+    keeps the last value PUT per key) — the acquire/release trace the
+    node-level table tests pin."""
+
+    def __init__(self, inner, model_load_ns):
+        self._inner = inner
+        self._ns = tuple(model_load_ns)
+        self.events: list[tuple[str, tuple[str, ...], str]] = []
+        self.values: dict[str, dict] = {}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _is_load_ns(self, namespace) -> bool:
+        ns = tuple(namespace)
+        return ns[: len(self._ns)] == self._ns
+
+    def put(self, namespace, key, value):
+        if self._is_load_ns(namespace):
+            self.events.append(("put", tuple(namespace), key))
+            self.values[key] = dict(value)
+        return self._inner.put(namespace, key, value)
+
+    def delete(self, namespace, key):
+        if self._is_load_ns(namespace):
+            self.events.append(("delete", tuple(namespace), key))
+        return self._inner.delete(namespace, key)
+
+
+def test_model_load_holder_acquired_on_run_start_and_released_on_success():
+    """The node ACQUIREs the holder BEFORE the prompt is sent — the run's
+    workload is visible to the resolver without any OpenCode probe — and the
+    finally safety net RELEASEs it on the success path too (the MCP server's
+    release already deleted it in production; the DELETE is harmless either
+    way). The table is empty again after the run; the value carries the
+    resolved model, the thread and the stage key."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    spy = _LoadSpyStore(services.store, services.model_load_ns)
+    services.store = spy
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, model="opencode/m1", kind="implement",
+        directory=_WORKTREE, thread_id="tid-load-acquire",
+    )
+    # One acquire PUT (the role's namespace, the run's holder key) THEN the
+    # release DELETE — in that order, and nothing else touched the table.
+    assert [e[0] for e in spy.events] == ["put", "delete"]
+    _op, ns, key = spy.events[0]
+    assert ns == tuple(services.model_load_ns) + ("dev",)
+    assert key == "tid-load-acquire/implement"
+    value = spy.values[key]
+    assert value["model"] == "opencode/m1"
+    assert value["thread_id"] == "tid-load-acquire"
+    assert value["stage_key"] == "implement"
+    assert value["session"] == updates["sessions"]["implement"]
+    # The table is empty again after the run.
+    assert model_load_holders(services.store, "dev") == []
+
+
+def test_model_load_holder_released_on_timeout():
+    """The safety net fires on EVERY wait-loop exit: a stage that times out
+    (no report by the deadline) still RELEASES its holder — the table never
+    leaks +1 workload until the next sync (the old probe self-healed because
+    finished sessions drop out of the active listing)."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, run_stage_agent
+
+    services, mock, _gh = _monitor_services(monitor=0.0, agent_timeout=1)
+    mock.silent_prompts_remaining = 1  # the prompt never reports
+    spy = _LoadSpyStore(services.store, services.model_load_ns)
+    services.store = spy
+    with pytest.raises(AgentSignalTimeout):
+        run_stage_agent(
+            {"sessions": {}}, services, role="dev", stage_id="implement",
+            prompt=_IMPL_PROMPT, model="opencode/m1", kind="implement",
+            directory=_WORKTREE, thread_id="tid-load-timeout",
+        )
+    # Acquired, then released by the finally net on the timeout exit.
+    assert [e[0] for e in spy.events] == ["put", "delete"]
+    assert spy.events[1][2] == "tid-load-timeout/implement"
+    assert model_load_holders(services.store, "dev") == []
+
+
+def test_model_load_retry_reacquires_the_same_holder():
+    """A retry (a second run of the SAME stage key) re-acquires the SAME
+    holder key — idempotent by design: never a double count, and the holder
+    follows the run (a resolved-model change between rounds overwrites it)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    spy = _LoadSpyStore(services.store, services.model_load_ns)
+    services.store = spy
+    for _ in range(2):
+        run_stage_agent(
+            {"sessions": {}}, services, role="dev", stage_id="implement",
+            prompt=_IMPL_PROMPT, model="opencode/m1", kind="implement",
+            directory=_WORKTREE, thread_id="tid-load-retry",
+        )
+    # One acquire per run — BOTH against the SAME key (never a double count)...
+    puts = [e for e in spy.events if e[0] == "put"]
+    assert {e[2] for e in puts} == {"tid-load-retry/implement"}
+    assert len(puts) == 2
+    # ...and every run's finally released it: the table is empty again.
+    assert model_load_holders(services.store, "dev") == []
+
+
+def test_registry_entry_stamps_the_resolved_model():
+    """The registry entry carries the concrete model the run resolved to —
+    the MCP server's release reads it to pick the RIGHT holder. A
+    server-default run (no model) stamps None and acquires NO holder (no
+    attributable model — the same documented limitation as the old probe)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    spy = _LoadSpyStore(services.store, services.model_load_ns)
+    services.store = spy
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="plan",
+        prompt="PLANNING stage: write the plan", model="opencode/m1",
+        kind="plan", directory=_WORKTREE, thread_id="tid-reg-model",
+    )
+    entry = services.store.get(services.mcp_registry_ns, updates["sessions"]["plan"])
+    assert entry.value["model"] == "opencode/m1"
+    # The server-default run: no model anywhere -> no holder, registry None.
+    services2, mock2, _gh = _monitor_services()
+    spy2 = _LoadSpyStore(services2.store, services2.model_load_ns)
+    services2.store = spy2
+    _text, _payload, updates2 = run_stage_agent(
+        {"sessions": {}}, services2, role="dev", stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        kind="plan", directory=_WORKTREE, thread_id="tid-reg-default",
+    )
+    entry2 = services2.store.get(services2.mcp_registry_ns, updates2["sessions"]["plan"])
+    assert entry2.value["model"] is None
+    # No acquire: the run never PUT a holder (the finally's DELETE attempt is
+    # the harmless no-op DELETE semantics make).
+    assert not [e for e in spy2.events if e[0] == "put"]
 
 
 # --------------------------------------------------------------------------

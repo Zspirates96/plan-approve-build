@@ -32,12 +32,30 @@ side ever calls the other directly:
   per stage key, written by the MCP server when the agent calls its submit
   (or error) tool and polled by the node that runs the stage. A signal IS the
   stage's result — the agent's last chat message is never read.
+- **Model load** (``pipeline/model_load/<role>``, user-scoped): the internal
+  per-model workload table the auto-model resolver reads INSTEAD of probing
+  OpenCode on every node. One item per in-flight stage run ("holder"); the
+  node ACQUIRES it (+1) when a run starts on a resolved model and the model's
+  workload drops by one when that model calls a submit or ``report_error``
+  tool (the MCP server RELEASES the holder — exactly once per run — and the
+  node releases it again as a safety net on every wait-loop exit). Load = the
+  count of holder items per ``model``. OpenCode is synced ONLY at issue
+  creation and restart (``auto_model.sync_model_load``), so the brief
+  submit-then-finish window (a session that has reported but is still "active"
+  to OpenCode) can never make a free model look busy.
 
 Namespaces here are RELATIVE — callers user-scope them like every other
 ``pipeline/*`` namespace (:func:`plan_approve_build.graph.user_scoped`;
 ``PipelineServices`` precomputes both). The MCP server reaches the same items
 through the Aegra store HTTP API, which scopes by the authenticated identity
 (single-tenant: ``anonymous`` — the same posture as the queue worker).
+
+Registry entries additionally carry ``model`` (the concrete model the stage
+resolved to — ``None`` when the stage runs on the server default and cannot be
+attributed) so the MCP server can release the RIGHT holder on a submit, and —
+once a run's model has reported — ``released_at`` (the MCP server's stamp that
+the holder is already released; it also tells the issue-creation/restart sync
+to NEVER re-count a submitted-but-still-finishing session).
 """
 
 from __future__ import annotations
@@ -48,9 +66,38 @@ from typing import Any
 # Relative namespaces (user-scoped by the callers):
 # - registry: key <opencode_session_id> -> the stage context (flat — the MCP
 #   server looks a session up WITHOUT knowing its thread);
-# - signals: + (<thread_id>,) -> key <stage_key> -> the reported result.
+# - signals: + (<thread_id>,) -> key <stage_key> -> the reported result;
+# - model_load: + (<role>,) -> one holder item per in-flight stage run (the
+#   auto-model resolver's internal workload table — see the module docstring).
 REGISTRY_NS = ("pipeline", "mcp", "registry")
 SIGNALS_NS = ("pipeline", "mcp", "signals")
+MODEL_LOAD_NS = ("pipeline", "model_load")
+
+# A holder item's key. The table is the auto-model resolver's source of load:
+# acquiring (+1) is an idempotent PUT and releasing (-1) an idempotent DELETE,
+# so concurrent acquires can never lose an update and a double release can
+# never drive a count negative (no read-modify-write anywhere). Two key
+# shapes share the one namespace:
+# - a PIPELINE holder, ``<thread_id>/<stage_key>`` — written by the node that
+#   runs the stage (retries/crash-recovery re-acquire the SAME key, never a
+#   double count; parallel reviewers get distinct ``<stage>:<i>`` keys);
+# - an EXTERNAL holder, ``external/<session_id>`` — a foreign/manual OpenCode
+#   session the issue-creation/restart sync attributes to a curated model.
+# The holder VALUE shape (both writers): ``{session, model, thread_id,
+# stage_key, kind, at}`` — ``model`` is the concrete "provider/model-id" the
+# run counts toward (``None`` never happens: unattributable runs are skipped),
+# ``thread_id``/``stage_key``/``kind`` are ``None`` for external holders.
+
+
+def model_load_holder_key(thread_id: str, stage_key: str) -> str:
+    """A pipeline holder's key: ``<thread_id>/<stage_key>`` (the sync and the
+    node's release both rebuild it from the registry entry)."""
+    return f"{thread_id}/{stage_key}"
+
+
+def model_load_external_key(session_id: str) -> str:
+    """An external (foreign session) holder's key: ``external/<session_id>``."""
+    return f"external/{session_id}"
 
 # The ``_meta`` key OpenCode puts the CALLING session's id under on every
 # tool call (``CallToolRequest.params._meta["ai.opencode/sessionID"]`` —

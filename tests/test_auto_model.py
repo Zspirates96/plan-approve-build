@@ -3,13 +3,22 @@ graph-level behavior.
 
 The resolver (``plan_approve_build.opencode.auto_model``) picks the model
 when a stage's ``work.model`` is the ``"auto"`` sentinel: the Settings
-priority list drives the choice, and the stage's ROLE server answers the two
-probes (in-use sessions / availability). The least-loaded fallback is silent;
-these tests keep the selection and probe-order contracts without a warning
-channel. Everything runs over ``mock_services()`` — its three role URLs are
-distinct (``http://mock-dev`` / ``http://mock-test`` /
-``http://mock-production``) over ONE mock instance, so the host-aware
-``mock.requests`` log shows WHERE a probe landed.
+priority list drives the choice, and LOAD comes from the INTERNAL holder
+table (``pipeline/model_load``) — the resolver makes NO OpenCode state probe
+per resolution. Only the AVAILABILITY probe (``generate/text``) runs, and
+only against idle models. The table is seeded by the node's acquire / the
+MCP server's release, and synced with OpenCode ONLY at issue creation /
+restart (:func:`sync_model_load`) — so a model that has reported is free
+immediately, even while its OpenCode session is still "active".
+
+The in-use tests are therefore TABLE-DRIVEN: they seed holder items (via
+``seed_model_load_holder``) instead of scripting running sessions, and assert
+the resolver picks accordingly AND makes no ``/api/session/active`` call. The
+foreign-session attribution and the unreachable-server cases live in the SYNC
+tests. The least-loaded fallback stays silent. Everything runs over
+``mock_services()`` — its three role URLs are distinct (``http://mock-dev`` /
+``http://mock-test`` / ``http://mock-production``) over ONE mock instance, so
+the host-aware ``mock.requests`` log shows WHERE a probe landed.
 """
 
 from __future__ import annotations
@@ -20,12 +29,13 @@ import httpx
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from mock_opencode import mock_services
+from mock_opencode import mock_services, model_load_holders, seed_model_load_holder
 from plan_approve_build.graph import build_graph
 from plan_approve_build.opencode.auto_model import (
     AUTO_MODEL,
     is_auto_model,
     resolve_auto_model,
+    sync_model_load,
 )
 from plan_approve_build.opencode.client import OpenCodeClient
 from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
@@ -149,65 +159,53 @@ def test_multiple_idle_first_usable_in_priority_order_wins():
 
 
 def test_busy_top_priority_skipped_single_idle_probed_and_wins():
-    """The top-priority model is busy (a foreign running session) -> the
-    next idle model wins. The idle set is probed even when it holds EXACTLY
-    ONE model; a usable probe result selects it regardless of priority."""
+    """The top-priority model is busy (a holder counts it) -> the next idle
+    model wins. The idle set is probed even when it holds EXACTLY ONE model;
+    a usable probe result selects it regardless of priority. The resolver
+    reads the internal table — it makes NO ``/api/session/active`` probe."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
-    _foreign_running(mock, "ses_busy", "opencode", "a")
+    seed_model_load_holder(services.store, "opencode/a")  # a is in use
     model = resolve_auto_model(services, "dev")
     assert model == "opencode/b"
-    # The in-use probe ran AND the availability probe ran on the single idle model.
-    assert any("/api/session/active" in r for r in mock.requests)
+    # No OpenCode state probe; the availability probe ran on the single idle model.
+    assert not any("/api/session/active" in r for r in mock.requests)
     assert mock.model_probes == ["opencode/b"]
 
 
 def test_single_idle_model_unusable_falls_back_to_it_anyway():
     """The sole idle model's availability probe fails, but the least-loaded
-    fallback still selects it because it has zero active sessions. The probe
-    no longer produces a user-facing warning; it only records availability for
-    this resolution."""
+    fallback still selects it because it has zero holders. The probe no longer
+    produces a user-facing warning; it only records availability for this
+    resolution."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
-    _foreign_running(mock, "ses_busy", "opencode", "a")  # a in use
+    seed_model_load_holder(services.store, "opencode/a")  # a in use
     mock.set_unusable("opencode/b")  # b idle but its probe fails
     model = resolve_auto_model(services, "dev")
     assert model == "opencode/b"
     assert mock.model_probes == ["opencode/b"]
 
 
-def test_sessions_without_a_model_are_not_attributed():
-    """A running session with NO pinned model (server default) cannot be
-    attributed to a curated model — it counts for nobody (documented
-    limitation): every model stays idle, the first usable wins."""
-    services, mock, gh = mock_services()
-    services.auto_models = ["opencode/a", "opencode/b"]
-    mock.sessions["ses_default"] = {"prompts": [], "responses": [], "env": {}, "model": None}
-    mock.mark_running("ses_default")
-    model = resolve_auto_model(services, "dev")
-    assert model == "opencode/a"  # both still idle -> probe -> priority order
-    assert sorted(mock.model_probes) == ["opencode/a", "opencode/b"]
-
-
-def test_every_model_busy_fewest_sessions_wins():
+def test_every_model_busy_fewest_holders_wins():
     """Every selected model in use -> NO availability probe; the model with
-    the FEWEST active sessions wins (issue point 10)."""
+    the FEWEST holders wins (issue point 10)."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
-    _foreign_running(mock, "ses_a1", "opencode", "a")
-    _foreign_running(mock, "ses_b1", "opencode", "b")
-    _foreign_running(mock, "ses_b2", "opencode", "b")
+    seed_model_load_holder(services.store, "opencode/a", thread_id="t1", stage_key="s1")
+    seed_model_load_holder(services.store, "opencode/b", thread_id="t2", stage_key="s2")
+    seed_model_load_holder(services.store, "opencode/b", thread_id="t3", stage_key="s3")
     model = resolve_auto_model(services, "dev")
-    assert model == "opencode/a"  # 1 active session vs b's 2
+    assert model == "opencode/a"  # 1 holder vs b's 2
     assert mock.model_probes == []  # no idle models -> nothing to probe
 
 
 def test_every_model_busy_tie_broken_by_priority():
-    """Equal active-session counts -> the priority order decides."""
+    """Equal holder counts -> the priority order decides."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
-    _foreign_running(mock, "ses_a1", "opencode", "a")
-    _foreign_running(mock, "ses_b1", "opencode", "b")
+    seed_model_load_holder(services.store, "opencode/a", thread_id="t1", stage_key="s1")
+    seed_model_load_holder(services.store, "opencode/b", thread_id="t2", stage_key="s2")
     model = resolve_auto_model(services, "dev")
     assert model == "opencode/a"  # tie -> first in the ordered list
 
@@ -241,44 +239,160 @@ def test_every_idle_probe_fails_least_loaded_fallback():
     assert model == "opencode/a"
 
 
-def test_probes_hit_the_role_server_only():
-    """Both probes target the stage's ROLE server (the one that will host
-    the session): dev-role resolution -> the mock-dev host; test-role ->
-    the mock-test host; the production server is NEVER probed (deploy is a
-    shell stage — the resolver never runs for it)."""
+def test_availability_probe_hits_the_role_server_only():
+    """The availability probe targets the stage's ROLE server (the one that
+    will host the session): dev-role resolution -> the mock-dev host;
+    test-role -> the mock-test host; the production server is NEVER probed
+    (deploy is a shell stage — the resolver never runs for it). The resolver
+    makes NO OpenCode state probe — only the availability probe runs."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     resolve_auto_model(services, "dev")
-    # Both probes ran (in-use + availability on the two idle models) —
-    # every request carries the mock-dev host.
+    # Only the availability probe ran (on the two idle models) — every request
+    # carries the mock-dev host, and none is a session-state probe.
     hosts = {r.split()[1].split("/")[0] for r in mock.requests}
     assert hosts == {"mock-dev"}
+    assert not any("/api/session/active" in r for r in mock.requests)
     del mock.requests[:]
     resolve_auto_model(services, "test")
     hosts = {r.split()[1].split("/")[0] for r in mock.requests}
     assert hosts == {"mock-test"}
 
 
-def test_in_use_probe_runs_before_availability_probe():
-    """The ordered request log: /api/session/active comes BEFORE the
-    generate/text calls for a multi-idle resolution (the gating order)."""
+def test_resolver_makes_no_session_state_probe():
+    """The load read is the INTERNAL table — the resolver issues NO
+    ``/api/session/active`` (or per-session) probe while resolving. Only the
+    availability probe (generate/text) runs, and only against idle models."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     resolve_auto_model(services, "dev")
-    active_idx = next(
-        i for i, r in enumerate(mock.requests) if "/api/session/active" in r
-    )
-    gen_idx = next(i for i, r in enumerate(mock.requests) if "/generate/text" in r)
-    assert active_idx < gen_idx
+    # No session-state probe of any kind (active listing OR per-session reads).
+    assert not any("/api/session/" in r for r in mock.requests)
+    assert any("/generate/text" in r for r in mock.requests)
 
 
 def test_unreachable_server_degrades_to_priority_pick():
-    """The role server is unreachable (transport failure on BOTH probes):
-    the in-use probe contributes nothing, the availability filtering is
-    moot -> the priority-order pick; the resolver never raises."""
+    """The role server is unreachable (transport failure) AND the services
+    carry no store: the load read degrades to "no information" and the
+    availability filtering is moot -> the priority-order pick; the resolver
+    never raises."""
     services = _unreachable_services(["opencode/a", "opencode/b"])
     model = resolve_auto_model(services, "dev")
-    assert model == "opencode/a"  # no in-use information -> priority order
+    assert model == "opencode/a"  # no load information -> priority order
+
+
+# --------------------------------------------------------------------------
+# The race the fix closes + the sync (the ONLY OpenCode probe)
+# --------------------------------------------------------------------------
+
+
+def test_released_model_is_free_despite_still_active_session():
+    """The issue's bug, regression-pinned: a model submits its output (its
+    holder is released) while its OpenCode session is STILL reported active.
+    The old per-resolution in-use probe read that active session as busy and
+    avoided the model; the resolver now reads the internal table — the
+    released model is free and the next resolution lands on it, making NO
+    session probe."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/a", "opencode/b"]
+    # Model-a was in use (a holder counted it) ...
+    key = seed_model_load_holder(
+        services.store, "opencode/a", thread_id="t1", stage_key="plan"
+    )
+    # ... its session is STILL active to OpenCode (the submit-window race) ...
+    mock.sessions["ses_a"] = {
+        "prompts": [],
+        "responses": [],
+        "env": {},
+        "model": {"providerID": "opencode", "id": "a"},
+    }
+    mock.mark_running("ses_a")
+    # ... and the model just submitted: its holder is released.
+    services.store.delete(
+        ("users", "anonymous", "pipeline", "model_load", "dev"), key
+    )
+    # The next resolution sees model-a FREE (the table) and lands on it.
+    model = resolve_auto_model(services, "dev")
+    assert model == "opencode/a"
+    # ... and it never asked OpenCode about the session state.
+    assert not any("/api/session/" in r for r in mock.requests)
+
+
+def test_sync_attributes_foreign_sessions_to_holders():
+    """The sync (issue creation / restart) is the ONLY OpenCode probe: a
+    foreign running session pinned to a curated model becomes an external
+    holder, so the resolver then counts it as load."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/a", "opencode/b"]
+    _foreign_running(mock, "ses_foreign_a", "opencode", "a")
+    sync_model_load(services, "dev")
+    holders = model_load_holders(services.store, "dev")
+    assert sorted(h.value["model"] for h in holders) == ["opencode/a"]
+    # The resolver now sees model-a busy -> it lands on model-b.
+    assert resolve_auto_model(services, "dev") == "opencode/b"
+
+
+def test_sync_does_not_attribute_sessions_without_a_model():
+    """A foreign running session with NO pinned model (server default) cannot
+    be attributed to a curated model — the sync creates no holder for it
+    (documented limitation): every model stays idle."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/a", "opencode/b"]
+    mock.sessions["ses_default"] = {
+        "prompts": [],
+        "responses": [],
+        "env": {},
+        "model": None,
+    }
+    mock.mark_running("ses_default")
+    sync_model_load(services, "dev")
+    assert model_load_holders(services.store, "dev") == []  # unattributable
+
+
+def test_sync_prunes_holders_whose_session_finished():
+    """The sync prunes a holder whose session is no longer active (a finished
+    orphan — e.g. the process died between acquire and release)."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/a", "opencode/b"]
+    seed_model_load_holder(
+        services.store, "opencode/a", thread_id="t1", stage_key="s1", session="ses_gone"
+    )
+    # No session is active (ses_gone finished) -> the sync prunes its holder.
+    sync_model_load(services, "dev")
+    assert model_load_holders(services.store, "dev") == []
+
+
+def test_sync_leaves_table_untouched_when_server_unreachable():
+    """An unreachable OpenCode server during the sync leaves the table
+    UNTOUCHED (the degradation contract) — the sync never raises."""
+    from mock_opencode import FakeStore
+
+    registry = ServerRegistry(
+        {
+            role: ServerInfo(role=role, url=f"http://mock-{role}", workspace="/repo")
+            for role in ("dev", "test", "production")
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    services = PipelineServices(
+        registry=registry,
+        client_factory=lambda info: OpenCodeClient(
+            info.url, None, transport=httpx.MockTransport(handler)
+        ),
+        store=FakeStore(),
+        model_load_ns=("users", "anonymous", "pipeline", "model_load"),
+        mcp_registry_ns=("users", "anonymous", "pipeline", "mcp", "registry"),
+    )
+    services.auto_models = ["opencode/a", "opencode/b"]
+    key = seed_model_load_holder(services.store, "opencode/a")
+    sync_model_load(services, "dev")  # must not raise
+    # The pre-existing holder is untouched (the failed sync pruned nothing).
+    assert services.store.get(
+        ("users", "anonymous", "pipeline", "model_load", "dev"), key
+    ) is not None
 
 
 # --------------------------------------------------------------------------
@@ -341,9 +455,9 @@ def test_auto_resolution_rides_the_live_session_tracking():
 
 def test_auto_rechecks_before_every_stage_prompt():
     """Per-execution resolution contract: plan runs on A while both models
-    are idle; a foreign session then makes A busy; the gate-approved
-    implement stage re-resolves BEFORE its prompt and lands on B (the plan
-    session stays on A)."""
+    are idle; another run then HOLDS A (seeded into the internal table — the
+    resolver's load source); the gate-approved implement stage re-resolves
+    BEFORE its prompt and lands on B (the plan session stays on A)."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/model-a", "opencode/model-b"]
     config = PipelineConfig.model_validate(
@@ -366,7 +480,12 @@ def test_auto_rechecks_before_every_stage_prompt():
         "id": "model-a",
     }
 
-    _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
+    # The load shifts: another run now holds model-a (a holder in the internal
+    # table — a later stage's run does NOT re-sync OpenCode, so the table is
+    # the only load source it sees).
+    seed_model_load_holder(
+        services.store, "opencode/model-a", thread_id="tid-other", stage_key="plan"
+    )
     result = g.invoke(Command(resume={"action": "approve", "note": None}), cfg)
     implement_session = result["sessions"]["implement"]
     assert mock.sessions[implement_session]["model"] == {
@@ -432,11 +551,14 @@ def test_auto_session_recreation_on_model_change():
     assert resumed.startswith("You are being re-run")
     assert "PLANNING stage" not in resumed
 
-    # The load shifts: model-a gets a foreign running session -> the retry's
-    # auto resolution lands on model-b (the only idle one — the single-idle
-    # availability probe confirms it usable) and the stale session is
-    # REPLACED.
-    _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
+    # The load shifts: another run now holds model-a (seeded into the internal
+    # table — the resolver's load source; a retry does NOT re-sync OpenCode) ->
+    # the retry's auto resolution lands on model-b (the only idle one — the
+    # single-idle availability probe confirms it usable) and the stale session
+    # is REPLACED.
+    seed_model_load_holder(
+        services.store, "opencode/model-a", thread_id="tid-other", stage_key="plan"
+    )
     result = g.invoke(
         Command(resume={"action": "reject", "note": "redo", "reject_target": "plan"}),
         cfg,
@@ -497,8 +619,6 @@ def test_parallel_reviewers_resolve_auto_independently():
     the same priority tie-break and the result carries no warning channel."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/model-a", "opencode/model-b"]
-    _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
-    _foreign_running(mock, "ses_busy_b", "opencode", "model-b")
     config = PipelineConfig.model_validate(
         {
             "name": "review-parallel-auto",
@@ -513,6 +633,14 @@ def test_parallel_reviewers_resolve_auto_independently():
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
     cfg = {"configurable": {"thread_id": "review-parallel-auto"}}
     g.invoke(_initial(), cfg)
+    # Every model is in use (a holder each — a tie) before the review stage
+    # resolves; both reviewers' least-loaded resolutions tie-break to A.
+    seed_model_load_holder(
+        services.store, "opencode/model-a", thread_id="tid-x", stage_key="s1"
+    )
+    seed_model_load_holder(
+        services.store, "opencode/model-b", thread_id="tid-y", stage_key="s2"
+    )
     result = g.invoke(Command(resume={"action": "approve", "note": None}), cfg)
     assert "__interrupt__" not in result
     assert "model_warning" not in result

@@ -1415,15 +1415,22 @@ goes idle:
   model (server default) always matches; transient API errors count as a
   match (never churn on a flaky server).
 - **Model resolution**: explicit `work.model` (the `"auto"` sentinel resolves
-  via the Settings priority list — `opencode/auto_model.py`: an in-use probe
-  on the stage's server, then a short-prompt availability probe on the idle
-  candidates; the least-loaded fallback is silent) → the server's own default.
+  via the Settings priority list — `opencode/auto_model.py`: the LOAD read is
+  the INTERNAL holder table `pipeline/model_load` — NO per-resolution OpenCode
+  state probe (the submit-window race fix: a model that reported is free the
+  instant it does, before its session finishes going idle) — then a
+  short-prompt availability probe on the idle candidates; the least-loaded
+  fallback is silent) → the server's own default.
   Resolution happens **on every agent-node execution, before the session
   lookup / creation / resume and before `send_prompt`**: a stable load resolves
   the same model again (plain resume, no churn), a shifted load recreates the
   session on the new model, and parallel reviewers resolve independently. The
-  active check is cheap; the availability probe is expensive and runs only
-  against models the active check just showed idle.
+  table read is cheap; the availability probe is expensive and runs only
+  against models the table just showed idle. The table is synced with OpenCode
+  at exactly TWO points (`sync_model_load`: issue creation — the thread's first
+  agent run — and worker restart); between them the node ACQUIREs a holder
+  before the prompt and it is released when the model reports (the MCP server's
+  submit/error tools) or on ANY wait-loop exit (the node's finally safety net).
 - **Store-side tracking**: `_track_session` writes the session id to
   `pipeline/sessions/<thread_id>` → `<stage_key>` **before** the wait —
   graph state only commits when a node RETURNS, so a run cancelled mid-stage
@@ -1849,8 +1856,8 @@ timeouts raise `OpenCodeTimeout`. Routes used:
 
 | Area | Routes |
 | --- | --- |
-| sessions | `POST /api/session` (create — idempotent via a client-chosen id), `GET`/`DELETE /api/session/{id}`, `GET /api/session/active` (running sessions — the cheap in-use probe), `POST /api/session/{id}/prompt` (async agent run), `POST /api/experimental/session/{id}/wait` (block until idle), `GET /api/session/{id}/message` (history), `GET /api/session/{id}/message/{messageID}` (one message — the shell stages read their command's result back), `POST /api/session/{id}/interrupt`, `PUT /api/session/{id}/environment` |
-| model availability | `POST /api/experimental/generate/text` (stateless one-shot — the expensive availability probe; used only at resolution time against models the active check showed idle) |
+| sessions | `POST /api/session` (create — idempotent via a client-chosen id), `GET`/`DELETE /api/session/{id}`, `GET /api/session/active` (running sessions — read ONLY by the model-load sync at issue creation / restart, never per resolution), `POST /api/session/{id}/prompt` (async agent run), `POST /api/experimental/session/{id}/wait` (block until idle), `GET /api/session/{id}/message` (history), `GET /api/session/{id}/message/{messageID}` (one message — the shell stages read their command's result back), `POST /api/session/{id}/interrupt`, `PUT /api/session/{id}/environment` |
+| model availability | `POST /api/experimental/generate/text` (stateless one-shot — the expensive availability probe; used only at resolution time against models the holder table showed idle) |
 | shell | `POST /api/shell`, `GET /api/shell/{id}` (status), `GET /api/shell/{id}/output?cursor=` (≈64KB pages; `location[directory]=` scopes the lookup), `DELETE /api/shell/{id}` (kills — also a session shell's) |
 | session shell | `POST /api/session/{id}/shell` — run one command IN a session (the CI verify / deploy stages): executes in the session's working directory, BLOCKS until the command exits (204), and the run shows in the web UI as a session shell message. `run_session_shell_command` GETs the client-chosen message id FIRST — a crash re-run recovers the command's result (running → poll; finished → read back) instead of running it twice; a 404 POSTs fresh |
 | worktrees | `GET`/`POST`/`DELETE /api/worktree` |
@@ -1960,15 +1967,24 @@ recorded in [setup.md §2](setup.md)).
 ### Auto-model resolution
 
 `opencode/auto_model.py` resolves the `"auto"` sentinel from the Settings
-priority list. It performs **two different probes**:
+priority list. The LOAD read is the **internal holder table**
+(`pipeline/model_load`) — the resolver makes NO OpenCode state probe per
+resolution. Its only OpenCode probe is the **availability check**:
 
-- **Active check** — `GET /api/session/active`, then `GET /api/session/{id}`
-  per running session to read each session's pinned model. This is a cheap
-  OpenCode-server query with no inference.
+- **Load (internal table)** — the count of holder items under the role's
+  `pipeline/model_load/<role>` namespace whose `model` matches. Holders are
+  written by the node (ACQUIRE before the prompt), deleted when the model
+  reports (the MCP server's submit/error tools), and deleted on ANY wait-loop
+  exit (the node's finally safety net). The table is synced with OpenCode at
+  exactly TWO points (`sync_model_load`: issue creation — the thread's first
+  agent run — and worker restart). That is what makes a model that just
+  reported free IMMEDIATELY: the old per-resolution active-session probe read
+  a session that was still "active" while its agent's submit was landing as
+  busy (the submit-window race this design fixes).
 - **Availability check** — `POST /api/experimental/generate/text` with a tiny
   prompt. This is a real model generation (prompt-cache / provider cost), so
-  it runs only at resolution time and only against models the active check
-  just showed idle.
+  it runs only at resolution time and only against models the table just
+  showed idle.
 
 The selection rules are:
 
@@ -1978,27 +1994,32 @@ The selection rules are:
    falls back to the highest-priority model.
 2. **Exactly one curated model idle** — probe that model. If it is usable, it
    wins even when it is last in the priority list. If its probe fails, the
-   least-loaded fallback still selects it because its active-session count is
-   zero, so the choice does not depend on priority in this case.
-3. **No curated model idle** — pick the model with the lowest load; if the
-   loads tie, pick the highest-priority model. No availability probe runs on
+   least-loaded fallback still selects it because its holder count is zero,
+   so the choice does not depend on priority in this case.
+3. **No curated model idle** — pick the model with the fewest holders; if the
+   counts tie, pick the highest-priority model. No availability probe runs on
    this path because there is no idle model to probe.
 
-**Idle** means that no running session on the stage's role server has the
-curated model pinned. "Running" comes from `GET /api/session/active`; each
-session's pinned model is read from `GET /api/session/{id}` and normalized to
-`provider/model`. A session without an explicit model is not attributed to a
+**Idle** means the curated model has no holder in the table. The sync places
+load as: a registered stage session (role matches) becomes its PIPELINE holder
+`<thread_id>/<stage_key>` — UNLESS its registry entry is already stamped
+`released_at` (it reported; re-counting a submitted-but-still-finishing session
+would re-introduce the very race being fixed) — and an unregistered (foreign /
+manual) session becomes an EXTERNAL holder `external/<sid>`, attributed by its
+pinned model. A session without an explicit model is not attributed to a
 curated model, a session that cannot be read contributes nothing, and an
-unreachable server leaves every curated model as an idle candidate. Idle is
-not the same as usable: the availability probe still decides whether an idle
-model can serve this resolution.
+unreachable server leaves the table UNTOUCHED (every curated model stays an
+idle candidate — the degradation contract). Holders whose session is no longer
+active are pruned by the sync (finished orphans). Idle is not the same as
+usable: the availability probe still decides whether an idle model can serve
+this resolution.
 
-**Load** is the plain integer count of active (running) sessions pinned to a
-curated model on that role server — not token throughput, latency, or CPU.
-The resolver re-evaluates both the active check and load on every agent-node
-execution. When no idle model is usable, the least-loaded choice is applied
-silently; the stage simply lands on the chosen model and later resolutions
-rebalance as sessions finish.
+**Load** is the plain integer count of the role's holders — not token
+throughput, latency, or CPU. The resolver re-reads the table on every
+agent-node execution; the two sync points reconcile it with OpenCode. When no
+idle model is usable, the least-loaded choice is applied silently; the stage
+simply lands on the chosen model and later resolutions rebalance as holders
+are released.
 
 ### `ServerRegistry` / `ServerInfo` (`opencode/servers.py`)
 
@@ -2193,7 +2214,8 @@ reference for where everything lives.
 | `pipeline/threads` | `<thread_id>` | `{values: {title, issue (capped), repo, status?, round?}, interrupted, thread_updated_at, mirrored_at}` — the THREAD MIRROR: the derived display index the Issues page's "All issues" list reads, so listing every issue needs **one store search, no thread fan-out** (Aegra serializes state reads at ~45ms each — the full fan-out is what made the cold `/api/issues` take seconds). The pipeline MCP server's `list_issues` tool reads the SAME index under the same ONE-search contract ([§6](#6-stage-execution)). Writers upsert/patch at create / edit / enqueue / demote / delete (`thread_updated_at: ""` forces the next refresh); the worker's reconcile pass (`_reconcile_thread_mirrors` — housekeeping, every tick **regardless of pause**) converges the rest via the `updated_at` gate + busy-thread rule + capped aged sweep (`MIRROR_SCAN_CAP` reads/tick, `MIRROR_SWEEP_SECS` age). Goes with the thread on issue deletion (dashboard delete paths, zombie sweep) and is pruned as an orphan otherwise. The thread state stays the source of truth — see [Issue queue](#issue-queue) |
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a work stage's FULL output — the shell stages' raw command output (+ exit code), every other work stage's archived output — `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — the graph state keeps only the truncated tail; the stored output is UN-CAPPED, `truncated` is False on every new write and remains only on legacy capped items). The pipeline MCP server's `get_stage_output` reads the latest-run items (`<stage_id>`; per-run `<stage_id>#<run>` items stay dashboard-only), falling back to the state field's preview ([§6](#6-stage-execution)) |
 | `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` (+ `"model"`, `"at"` for an agent execution's resolved model; + `"run_id"`, `"message_id"` while the run's work is in flight) — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state, the issue page can link the stage's session in the OpenCode web UI, and the thread page can show the model currently in use before the node returns. The intent fields double as the crash-recovery marker: written before the prompt/send or the command's POST, consumed when the result is in hand — a re-enqueued run (same `run_id`) recovers its in-flight work instead of starting it twice ([§6](#6-stage-execution)) |
-| `pipeline/mcp/registry` | `<session id>` | `{"session", "thread_id", "user_id", "stage_id", "stage_key", "kind", "role", "run_id", "at"}` (+ optional `"submitted_at"` — the one-shot guard stamp; + optional `"waiting"` — `{until, minutes, reason, at}`, the `report_waiting` nudge-postponement window the channel monitor honors while `until` lies in the future) — the MCP server's authorization table: an agent stage registers its session BEFORE the prompt is sent, and the server rejects tool calls from unregistered sessions (stray agents cannot signal) ([§6](#6-stage-execution)) |
+| `pipeline/mcp/registry` | `<session id>` | `{"session", "thread_id", "user_id", "stage_id", "stage_key", "kind", "role", "run_id", "model", "at"}` (`"model"` is the resolved concrete model or `null` for a server-default run — the MCP server reads it to release the RIGHT holder; + optional `"submitted_at"` — the one-shot guard stamp; + optional `"released_at"` — the model-load release stamp, gating the holder DELETE to exactly once; + optional `"waiting"` — `{until, minutes, reason, at}`, the `report_waiting` nudge-postponement window the channel monitor honors while `until` lies in the future) — the MCP server's authorization table: an agent stage registers its session BEFORE the prompt is sent, and the server rejects tool calls from unregistered sessions (stray agents cannot signal) ([§6](#6-stage-execution)) |
+| `pipeline/model_load` | `<role>` → `<thread_id>/<stage_key>` (pipeline holder) or `external/<session_id>` (foreign holder) | `{"session", "model", "thread_id", "stage_key", "kind", "at"}` — the INTERNAL holder table the auto-model resolver reads as its LOAD source (NO per-resolution OpenCode probe). The node ACQUIREs a holder before the prompt; the MCP server DELETEs it when the model reports (submit/error tool, gated by `released_at`) and the node's finally safety net DELETEs it on ANY wait-loop exit (timeout/stop/error). Synced with OpenCode at exactly TWO points (`sync_model_load`: issue creation + worker restart), which also prunes holders whose session is no longer active. Load = the per-role holder count; the dashboard's delete paths sweep a thread's pipeline holders (`<thread_id>/` key prefix). See [§6](#6-stage-execution) and [Auto-model resolution](#auto-model-resolution) |
 | `pipeline/mcp/signals` | `<thread_id>` → `<stage_key>` | `{"status": "complete"\|"error", "output", ...}` (verdict/findings for review/test; `message`/`kind` for errors) — the agent's MCP report: the MCP server writes it, the node waits on it event-driven (the server pokes the thread's Redis channel after the write; the node re-reads the store on the poke and on a fallback cadence) as the stage's result. Kept after consumption until the next fresh send clears it (crash recovery reads it back) |
 | `pipeline/events` | `<thread_id>` → `halt` | `{"status": "stopped"\|"deleted", "at"}` — the thread-level HALT marker: the dashboard's Stop / Delete buttons write it; a waiting node reads it on every store-check iteration (before the signal read — the user's intent outranks a concurrent completion). "stopped" bails into the "stopped" escalation (sessions interrupted); "deleted" ends the run (ThreadDeleted re-raises — the thread and checkpoint are gone). Cleared by the fresh-send clear (a stale stop can never re-fire; "continue" after a stop IS the answer); SURVIVES crash recovery (a stop during the outage still applies). The dashboard also sweeps it (with the signals + registry items) when the issue is deleted |
 | `pipeline/events` | `<thread_id>` → `agent_error` | `{message, kind, session_id, stage_id, stage_key, at}` — the thread-level AGENT-ERROR marker (the LATE report's carrier): the MCP server's `report_error` writes it when the calling session's registry entry ALREADY carries `submitted_at` (the stage's signal can no longer reach a wait — it would be dead-lettered). The queue worker's escalation pass consumes it (a gate-paused thread is resumed with `escalate`); the gate's escalate merge reads + consumes it (the message and caller identity ride into the escalation context and the reporting stage becomes `node`, tagged `reason: "agent_report"` — the decision card renders it, carrying WHY the pipeline stopped and where it came from); the stage wait loops bail on it while ACTIVE while preserving the marker's stage identity as the source (thread-level — every wait running when the report lands sees it; a marker landing BEFORE the next stage's fresh-send clear is consumed by that clear and reaches no wait — the gate-less chain's coverage limit, §6). The fresh-send clear consumes it like the halt marker; the worker prunes it on a deleted/terminal thread or one already at the decision point ([§6](#6-stage-execution)) |

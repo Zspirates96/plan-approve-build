@@ -477,6 +477,23 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
+    // Model-load holders (the auto-model resolver's load table): pipeline
+    // holders are keyed `<thread_id>/<stage_key>` under each role's
+    // namespace — sweep this thread's ones so a deleted issue never leaks
+    // +1 workload (the "<id>/" prefix delimiter keeps sibling thread ids
+    // out). External holders (foreign sessions) are NOT touched; the
+    // issue-creation/restart sync reconciles anything missed here.
+    try {
+      const holders = await storeSearch(["pipeline", "model_load"], 500);
+      const holderPrefix = `${threadId}/`;
+      for (const item of holders) {
+        if (item.key.startsWith(holderPrefix)) {
+          await storeDelete(item.namespace, item.key);
+        }
+      }
+    } catch {
+      /* best effort */
+    }
     return cleanup;
   }
 

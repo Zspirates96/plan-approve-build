@@ -196,6 +196,11 @@ const EVENTS_NS = ["pipeline", "events"];
 // value.thread_id) and the per-thread signal items.
 const MCP_REGISTRY_NS = ["pipeline", "mcp", "registry"];
 const MCP_SIGNALS_NS = ["pipeline", "mcp", "signals"];
+// The internal model-load table (opencode/auto_model.py): the auto-model
+// resolver's LOAD source. Pipeline holders are keyed `<thread_id>/<stage_key>`
+// under each role's sub-namespace — swept by key prefix on delete (external
+// holders of foreign sessions are left to the sync).
+const MODEL_LOAD_NS = ["pipeline", "model_load"];
 const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 const WORK_STAGE_KINDS = new Set([
   "plan",
@@ -1638,6 +1643,22 @@ export default function ThreadDetailPage() {
           const v = item.value as { thread_id?: string } | null;
           if (v && v.thread_id === threadId) {
             await storeDelete(MCP_REGISTRY_NS, item.key);
+          }
+        }
+      } catch {
+        // best effort
+      }
+      // Model-load holders (the auto-model resolver's load table): pipeline
+      // holders are keyed `<thread_id>/<stage_key>` under each role's
+      // sub-namespace, so the thread id lives in the KEY (not the namespace) —
+      // sweep by key prefix across every role, leaving external holders of
+      // foreign sessions to the issue-creation/restart sync. Best effort.
+      try {
+        const holders = await storeSearch(MODEL_LOAD_NS, 500);
+        const holderPrefix = `${threadId}/`;
+        for (const item of holders) {
+          if (item.key.startsWith(holderPrefix)) {
+            await storeDelete(item.namespace, item.key);
           }
         }
       } catch {

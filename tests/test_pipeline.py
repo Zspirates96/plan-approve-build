@@ -766,6 +766,10 @@ def test_services_load_from_store():
         "mcp",
         "registry",
     )
+    # The internal model-load table (the auto-model resolver's LOAD source —
+    # acquired by the node, released on report; synced with OpenCode only at
+    # issue creation / restart). User-scoped like every other namespace.
+    assert services.model_load_ns == ("users", "anonymous", "pipeline", "model_load")
     # Unconfigured role -> actionable error.
     with pytest.raises(LookupError, match="no OpenCode server configured"):
         services.registry.get("production")

@@ -139,12 +139,13 @@ import logging
 import math
 import os
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 
 from plan_approve_build.graph import DEFAULT_USER, user_scoped
-from plan_approve_build.mcp_signals import AGENT_ERROR_KEY, EVENTS_NS
+from plan_approve_build.mcp_signals import AGENT_ERROR_KEY, EVENTS_NS, MODEL_LOAD_NS, REGISTRY_NS
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.nodes.gate import (
     LEGACY_APPROVE_ALIASES,
@@ -467,6 +468,99 @@ def _mirror_aged(mirrored_at: Any, cutoff: float) -> bool:
     return ts.timestamp() < cutoff
 
 
+class _SyncHttpStore:
+    """Synchronous stand-in for the LangGraph store API over Aegra's HTTP
+    routes (``GET``/``PUT``/``DELETE /store/items`` + the namespace search) —
+    the queue worker's tick client is async, but the restart model-load sync
+    (:func:`plan_approve_build.opencode.auto_model.sync_model_load`) uses the
+    SYNC store API the nodes use. One-shot at startup; namespaces are passed
+    fully user-scoped (this worker's convention — the same shape the tick
+    loop's own store writes use). Item objects mirror the store's
+    ``.key`` / ``.value`` surface."""
+
+    def __init__(self, base_url: str, timeout: float = 15.0):
+        self._http = httpx.Client(base_url=base_url, timeout=timeout)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def get(self, namespace: Any, key: str) -> Any:
+        r = self._http.get(
+            "/store/items",
+            params={"namespace": ".".join(namespace), "key": key},
+        )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        value = (r.json() or {}).get("value")
+        return SimpleNamespace(key=key, value=value) if value is not None else None
+
+    def search(self, namespace_prefix: Any, limit: int = 10, **_kwargs: Any) -> list:
+        r = self._http.post(
+            "/store/items/search",
+            json={"namespace_prefix": list(namespace_prefix), "limit": limit},
+        )
+        r.raise_for_status()
+        items = (r.json() or {}).get("items") or []
+        return [
+            SimpleNamespace(key=i.get("key"), value=i.get("value"))
+            for i in items
+            if isinstance(i, dict)
+        ]
+
+    def put(self, namespace: Any, key: str, value: dict) -> None:
+        r = self._http.put(
+            "/store/items", json={"namespace": list(namespace), "key": key, "value": value}
+        )
+        r.raise_for_status()
+
+    def delete(self, namespace: Any, key: str) -> None:
+        r = self._http.request(
+            "DELETE", "/store/items", json={"namespace": list(namespace), "key": key}
+        )
+        if r.status_code == 404:
+            return
+        r.raise_for_status()
+
+
+class _RestartSyncServices:
+    """The minimal services surface ``sync_model_load`` reads, backed by a
+    sync HTTP store: the queue worker has no LangGraph store (only HTTP), and
+    the restart sync runs off the event loop. ``client_for`` builds an
+    OpenCodeClient from ``pipeline/servers`` (raising ``LookupError`` for an
+    unconfigured role — which ``sync_model_load`` degrades on)."""
+
+    def __init__(
+        self,
+        store: _SyncHttpStore,
+        *,
+        model_load_ns: Any,
+        registry_ns: Any,
+        servers_ns: Any,
+    ):
+        self.store = store
+        self.model_load_ns = tuple(model_load_ns)
+        self.mcp_registry_ns = tuple(registry_ns)
+        self._servers_ns = tuple(servers_ns)
+        self._clients: dict[str, Any] = {}
+
+    def client_for(self, role: str) -> Any:
+        client = self._clients.get(role)
+        if client is None:
+            from plan_approve_build.opencode.client import OpenCodeClient
+
+            item = self.store.get(self._servers_ns, role)
+            value = getattr(item, "value", None) if item is not None else None
+            url = value.get("url") if isinstance(value, dict) else None
+            if not url:
+                raise LookupError(
+                    f"no OpenCode server configured for role '{role}'"
+                )
+            client = OpenCodeClient(str(url), value.get("password"))
+            self._clients[role] = client
+        return client
+
+
 class QueueWorker:
     """One ``tick()`` = one dispatch pass. Stateless by design: every call
     re-derives the queue, the limit, and the slot count from Aegra, so a
@@ -475,6 +569,7 @@ class QueueWorker:
 
     def __init__(self, client: httpx.AsyncClient, user_id: str = DEFAULT_USER):
         self.client = client
+        self.user_id = user_id
         self.queue_ns = list(user_scoped(user_id, QUEUE_NS))
         self.drafts_ns = list(user_scoped(user_id, DRAFTS_NS))
         self.threads_ns = list(user_scoped(user_id, THREADS_NS))
@@ -484,6 +579,51 @@ class QueueWorker:
         # mcp_signals.EVENTS_NS): the agent-error escalation pass searches
         # it for pending markers (one item per thread that reported late).
         self.events_ns = list(user_scoped(user_id, EVENTS_NS))
+        # The model-load table + the MCP registry + the server registry (all
+        # mcp_signals / pipeline conventions): the RESTART model-load sync
+        # rebuilds every configured role's holder table from OpenCode before
+        # the first tick (see ``_sync_model_load_restart``).
+        self.model_load_ns = list(user_scoped(user_id, MODEL_LOAD_NS))
+        self.registry_ns = list(user_scoped(user_id, REGISTRY_NS))
+        self.servers_ns = list(user_scoped(user_id, ("pipeline", "servers")))
+
+    # -- the restart model-load sync --------------------------------------------
+
+    def _sync_model_load_restart(self, aegra_url: str) -> None:
+        """RESTART re-anchor of the auto-model holder table — ONE of the only
+        two points it is synced with OpenCode (the other is issue creation).
+
+        Rebuilds every configured role's holder table from that server's active
+        sessions, healing post-crash drift (a holder a dead process never
+        released, a foreign session that appeared while the worker was down).
+        SYNCHRONOUS on purpose: ``sync_model_load`` and the OpenCode client are
+        sync, and ``run()`` calls this through ``asyncio.to_thread`` so the
+        probe + store I/O never block the event loop. It builds its own sync
+        HTTP store (the tick client is async). Best effort: a per-role failure
+        is logged and skipped, and the dispatch loop starts on the existing
+        table regardless — housekeeping must never wedge dispatch. Production
+        is shell-only (never resolved), so only dev/test are synced."""
+        from plan_approve_build.opencode.auto_model import sync_model_load
+
+        store = _SyncHttpStore(aegra_url)
+        try:
+            services = _RestartSyncServices(
+                store,
+                model_load_ns=self.model_load_ns,
+                registry_ns=self.registry_ns,
+                servers_ns=self.servers_ns,
+            )
+            for role in ("dev", "test"):
+                try:
+                    sync_model_load(services, role)
+                except Exception:  # noqa: BLE001 — one role's failure never blocks the rest
+                    log.exception(
+                        "model-load restart sync failed for role '%s' — "
+                        "continuing with the existing table",
+                        role,
+                    )
+        finally:
+            store.close()
 
     # -- the dispatch pass ----------------------------------------------------
 
@@ -1657,6 +1797,15 @@ async def run(
     user_id = user_id or os.environ.get("QUEUE_USER_ID", DEFAULT_USER)
     async with httpx.AsyncClient(base_url=url, timeout=30.0) as client:
         worker = QueueWorker(client, user_id)
+        # RESTART re-anchor: rebuild the auto-model holder table from OpenCode
+        # before the first tick — one of the only two points it is synced (the
+        # other is issue creation). Runs off the event loop (the probe + store
+        # I/O are sync); best effort — a failure logs and the loop starts on
+        # the existing table, never wedging dispatch.
+        try:
+            await asyncio.to_thread(worker._sync_model_load_restart, url)
+        except Exception:  # noqa: BLE001 — housekeeping must never wedge dispatch
+            log.exception("model-load restart sync failed — starting on the existing table")
         while True:
             try:
                 await worker.tick()

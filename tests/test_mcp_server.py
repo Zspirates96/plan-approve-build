@@ -57,6 +57,12 @@ SIGNALS = ("users", "anonymous", "pipeline", "mcp", "signals")
 EVENTS = ("users", "anonymous", "pipeline", "events")  # the marker namespaces' root
 THREADS = ("users", "anonymous", "pipeline", "threads")  # the thread mirror
 OUTPUTS = ("users", "anonymous", "pipeline", "outputs")  # the full-output root
+MODEL_LOAD = ("users", "anonymous", "pipeline", "model_load")  # the load table's root
+
+
+def _holder_key(thread_id: str, stage_key: str) -> str:
+    """A pipeline holder's key (mirrors mcp_signals.model_load_holder_key)."""
+    return f"{thread_id}/{stage_key}"
 
 
 def _run(coro):
@@ -85,6 +91,10 @@ class FakeAegra:
         self.fail_event_puts = False
         self.fail_searches = False
         self.fail_state_gets = False
+        # Fails ONLY the model-load holder DELETE (the release path) — the
+        # release is best effort, so a blip here must never change the tool's
+        # ack or the signal.
+        self.fail_model_load_deletes = False
         self.reads: list[tuple[str, str]] = []
         self.put_count = 0
 
@@ -188,6 +198,16 @@ class FakeAegra:
             self.items[(ns, body["key"])] = body["value"]
             self.put_count += 1
             return httpx.Response(204)
+        if request.method == "DELETE" and path == "/store/items":
+            body = json.loads(request.content)
+            ns = ("users", "anonymous", *body["namespace"])
+            if (
+                self.fail_model_load_deletes
+                and ns[: len(MODEL_LOAD)] == MODEL_LOAD
+            ):
+                return httpx.Response(500, json={"detail": "store down"})
+            self.items.pop((ns, body["key"]), None)
+            return httpx.Response(204)
         if request.method == "POST" and path == "/store/items/search":
             # The route the dashboard's issues page and the queue worker use:
             # a RELATIVE namespace_prefix, user-scoped by the API; the limit
@@ -235,6 +255,32 @@ class FakeAegra:
         """The thread's late-report agent-error marker (what a stamped
         session's report_error writes next to the dead-lettered signal)."""
         return self.items.get(((*EVENTS, thread_id), AGENT_ERROR_KEY))
+
+    def seed_holder(
+        self,
+        *,
+        role: str = "dev",
+        thread_id: str = "7",
+        stage_key: str = "review:0",
+        model: str = "opencode/review-model",
+        session: str = "ses_1",
+    ) -> str:
+        """Put a model-load holder item exactly as the node's acquire would
+        (the resolver's load source). Returns the holder key."""
+        key = _holder_key(thread_id, stage_key)
+        self.items[(MODEL_LOAD + (role,), key)] = {
+            "session": session,
+            "model": model,
+            "thread_id": thread_id,
+            "stage_key": stage_key,
+            "kind": "review",
+            "at": "2026-01-01T00:00:00+00:00",
+        }
+        return key
+
+    def holder(self, *, role: str = "dev", thread_id: str = "7", stage_key: str = "review:0") -> dict | None:
+        """The model-load holder item (``None`` once the release deleted it)."""
+        return self.items.get((MODEL_LOAD + (role,), _holder_key(thread_id, stage_key)))
 
 
 class StubCtx:
@@ -440,6 +486,151 @@ def test_guard_resets_with_the_next_round():
     assert first.startswith("Recorded")
     assert second.startswith("Recorded")
     assert aegra.signal()["output"] == "round 2"
+
+
+# -- the model-load release (the submit-window race fix) -----------------------
+
+
+def test_submit_releases_the_model_holder():
+    """The FIRST recorded submit releases the model's workload: the holder is
+    deleted and ``released_at`` is stamped — the model is free the instant it
+    reports, before its OpenCode session finishes going idle."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", model="opencode/review-model")
+    aegra.seed_holder(model="opencode/review-model")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    ack = _run(
+        _submit(
+            store, "ses_1", "review_submit", {"status": STATUS_COMPLETE, "output": "done"}
+        )
+    )
+    assert ack.startswith("Recorded")
+    assert aegra.holder() is None  # the holder is released
+    entry = aegra.items[(REGISTRY, "ses_1")]
+    assert entry.get("released_at")
+    assert entry.get("submitted_at")  # the one-shot guard is stamped too
+
+
+def test_report_error_releases_the_model_holder():
+    """``report_error`` frees the model too (a submit OR an error report ends
+    the model's work); it never stamps the one-shot guard."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", model="opencode/review-model")
+    aegra.seed_holder(model="opencode/review-model")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    ack = _run(
+        _submit(
+            store, "ses_1", "report_error", {"status": STATUS_ERROR, "message": "no access"}
+        )
+    )
+    assert "Recorded" in ack
+    assert aegra.holder() is None
+    entry = aegra.items[(REGISTRY, "ses_1")]
+    assert entry.get("released_at")
+    assert not entry.get("submitted_at")  # report_error never stamps the guard
+
+
+def test_duplicate_submit_releases_once():
+    """A duplicate submit is refused by the one-shot guard before it reaches
+    the release, so the holder is released exactly once (by the first submit)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", model="opencode/review-model")
+    aegra.seed_holder(model="opencode/review-model")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        first = await _submit(
+            store, "ses_1", "review_submit", {"status": STATUS_COMPLETE, "output": "real"}
+        )
+        second = await _submit(
+            store, "ses_1", "review_submit", {"status": STATUS_COMPLETE, "output": "probe"}
+        )
+        return first, second
+
+    first, second = _run(go())
+    assert first.startswith("Recorded")
+    assert second.startswith("NOT RECORDED")
+    assert aegra.holder() is None
+
+
+def test_report_error_after_submit_releases_once():
+    """submit THEN report_error: the submit releases the model; the later
+    report_error sees ``released_at`` and does NOT release a second time."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", model="opencode/review-model")
+    aegra.seed_holder(model="opencode/review-model")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        await _submit(
+            store, "ses_1", "review_submit", {"status": STATUS_COMPLETE, "output": "x"}
+        )
+        await _submit(
+            store, "ses_1", "report_error", {"status": STATUS_ERROR, "message": "wrong"}
+        )
+
+    _run(go())
+    assert aegra.holder() is None
+    assert aegra.items[(REGISTRY, "ses_1")].get("released_at")
+
+
+def test_repeated_report_error_releases_once():
+    """report_error is never one-shot, but the ``released_at`` stamp makes the
+    release exactly-once: a second report_error does not release again."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", model="opencode/review-model")
+    aegra.seed_holder(model="opencode/review-model")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        await _submit(
+            store, "ses_1", "report_error", {"status": STATUS_ERROR, "message": "first"}
+        )
+        await _submit(
+            store, "ses_1", "report_error", {"status": STATUS_ERROR, "message": "second"}
+        )
+
+    _run(go())
+    assert aegra.holder() is None
+    assert aegra.items[(REGISTRY, "ses_1")].get("released_at")
+
+
+def test_registry_without_model_does_not_release():
+    """A server-default stage (no attributable model) never acquired a holder:
+    the submit still records, but there is no release and no ``released_at``."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")  # no model field
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    ack = _run(
+        _submit(
+            store, "ses_1", "review_submit", {"status": STATUS_COMPLETE, "output": "done"}
+        )
+    )
+    assert ack.startswith("Recorded")
+    entry = aegra.items[(REGISTRY, "ses_1")]
+    assert not entry.get("released_at")
+    assert entry.get("submitted_at")  # the guard is still stamped
+
+
+def test_release_failure_does_not_change_the_ack():
+    """The release is best effort: a store blip on the holder DELETE is logged
+    and the tool still acks + records the signal (the sync points reconcile)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", model="opencode/review-model")
+    aegra.seed_holder(model="opencode/review-model")
+    aegra.fail_model_load_deletes = True
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    ack = _run(
+        _submit(
+            store, "ses_1", "review_submit", {"status": STATUS_COMPLETE, "output": "done"}
+        )
+    )
+    assert ack.startswith("Recorded")
+    assert aegra.signal() is not None  # the signal still landed
 
 
 def test_report_error_is_never_guarded():
