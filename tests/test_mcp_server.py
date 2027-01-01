@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -22,6 +23,7 @@ from plan_approve_build.mcp_server import (
     SignalPublisher,
     StoreClient,
     _error_detail,
+    _report_waiting,
     _session_id,
     _submit,
     build_server,
@@ -31,6 +33,7 @@ from plan_approve_build.mcp_signals import (
     REGISTRY_NS,
     STATUS_COMPLETE,
     STATUS_ERROR,
+    WAITING_KEY,
 )
 
 
@@ -55,15 +58,17 @@ def _run(coro):
 class FakeAegra:
     """The store API surface the MCP server uses, in memory: GET/PUT
     /store/items with Aegra's user-scoping (everything lands under
-    ``users/anonymous``). ``fail_puts`` fails EVERY write; ``fail_registry_puts``
-    fails ONLY registry-namespace writes (the guard-stamp path);
-    ``fail_event_puts`` fails ONLY events-namespace writes (the late-report
-    agent-error marker's path)."""
+    ``users/anonymous``). ``fail_puts`` fails EVERY write;
+    ``fail_registry_puts`` fails ONLY registry-namespace writes (the guard
+    stamp + the waiting marker's path); ``fail_registry_gets`` fails ONLY
+    registry-namespace reads; ``fail_event_puts`` fails ONLY events-namespace
+    writes (the late-report agent-error marker's path)."""
 
     def __init__(self):
         self.items: dict[tuple[tuple[str, ...], str], dict] = {}
         self.fail_puts = False
         self.fail_registry_puts = False
+        self.fail_registry_gets = False
         self.fail_event_puts = False
 
     def seed_registry(self, session_id: str, **overrides) -> None:
@@ -84,6 +89,8 @@ class FakeAegra:
         if request.method == "GET" and path == "/store/items":
             ns = ("users", "anonymous", *request.url.params["namespace"].split("."))
             key = request.url.params["key"]
+            if self.fail_registry_gets and ns == REGISTRY:
+                return httpx.Response(500, json={"detail": "registry down"})
             value = self.items.get((ns, key))
             if value is None:
                 return httpx.Response(404, json={"detail": "not found"})
@@ -106,6 +113,13 @@ class FakeAegra:
 
     def signal(self, thread_id: str = "7", stage_key: str = "review:0") -> dict | None:
         return self.items.get(((*SIGNALS, thread_id), stage_key))
+
+    def waiting(self, session_id: str = "ses_1") -> dict | None:
+        """The session's WAITING marker (what ``report_waiting`` stamps onto
+        its registry entry)."""
+        entry = self.items.get((REGISTRY, session_id))
+        value = entry.get(WAITING_KEY) if isinstance(entry, dict) else None
+        return value if isinstance(value, dict) else None
 
     def agent_error(self, thread_id: str = "7") -> dict | None:
         """The thread's late-report agent-error marker (what a stamped
@@ -390,6 +404,151 @@ def test_guard_stamp_failure_still_acks_recorded():
     assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
 
 
+# -- the waiting reporter (report_waiting) ------------------------------------------
+
+
+def test_report_waiting_stamps_the_registry_entry():
+    """The attestation: a registered session postpones the nudges — the
+    marker lands on the session's OWN registry entry (``until`` ≈ now + the
+    requested window, plus minutes/reason/at), NO signal is written, and the
+    one-shot guard stays unstamped (the tool is repeatable)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    before = datetime.now(timezone.utc)
+    ack = _run(_report_waiting(store, "ses_1", 30, "live test suite running"))
+    after = datetime.now(timezone.utc)
+
+    assert ack.startswith("Recorded")
+    assert "30 minutes" in ack
+    marker = aegra.waiting()
+    assert marker is not None
+    assert marker["minutes"] == 30
+    assert marker["reason"] == "live test suite running"
+    # ``until`` is the ABSOLUTE window end (second-precision ISO): bounded
+    # by the call's wall-clock window + the truncation slack.
+    until = datetime.fromisoformat(marker["until"])
+    assert before + timedelta(minutes=30) - timedelta(seconds=1) <= until
+    assert until <= after + timedelta(minutes=30)
+    # No signal, no guard stamp — the stage can still submit afterwards.
+    assert aegra.signal() is None
+    assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
+
+
+def test_report_waiting_is_repeatable_and_extends_the_window():
+    """A later call OVERWRITES the marker (extend/refresh — no one-shot
+    guard): the second window replaces the first, and a blank reason is
+    recorded as empty (diagnostic text never carries into a verdict)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        first = await _report_waiting(store, "ses_1", 30, "live test run")
+        marker_after_first = aegra.waiting()
+        second = await _report_waiting(store, "ses_1", 5, "   ")
+        return first, marker_after_first, second
+
+    first, marker_after_first, second = _run(go())
+    assert first.startswith("Recorded")
+    assert second.startswith("Recorded")
+    marker = aegra.waiting()
+    assert marker["minutes"] == 5
+    assert marker["reason"] == ""
+    # The window was recomputed from the SECOND call, not extended past it.
+    assert marker["until"] < marker_after_first["until"]
+
+
+def test_report_waiting_is_allowed_for_every_stage():
+    """The tool needs no stage authorization beyond registration (any kind
+    can hit a long-running wait — the test stage's live run is the motive
+    case, but plan/implement/pr can wait too)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1", kind="plan", stage_id="plan", stage_key="plan")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    ack = _run(_report_waiting(store, "ses_1", 10, ""))
+    assert ack.startswith("Recorded")
+    assert aegra.waiting() is not None
+
+
+def test_report_waiting_refuses_a_non_positive_window():
+    """``minutes`` must be a positive whole number: 0/negative/garbage are
+    refused WITHOUT a write (the agent resubmits a real window)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        zero = await _report_waiting(store, "ses_1", 0, "")
+        negative = await _report_waiting(store, "ses_1", -5, "")
+        garbage = await _report_waiting(store, "ses_1", "abc", "")
+        return zero, negative, garbage
+
+    zero, negative, garbage = _run(go())
+    for ack in (zero, negative, garbage):
+        assert ack.startswith("NOT RECORDED")
+        assert "minutes" in ack
+    assert aegra.waiting() is None
+
+
+def test_report_waiting_rejects_unregistered_and_missing_sessions():
+    """The resolution contract is the submit path's: no session id and an
+    unregistered session are refused with the SAME actionable strings (the
+    agent's recovery affordances must not depend on which tool it called)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        no_session = await _report_waiting(store, None, 10, "")
+        unregistered = await _report_waiting(store, "ses_unknown", 10, "")
+        return no_session, unregistered
+
+    no_session, unregistered = _run(go())
+    assert no_session.startswith("ERROR")
+    assert "no OpenCode session id" in no_session
+    assert unregistered.startswith("ERROR")
+    assert "not registered" in unregistered
+    assert aegra.waiting() is None
+
+
+def test_report_waiting_registry_read_failure_asks_for_a_retry():
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    aegra.fail_registry_gets = True
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    ack = _run(_report_waiting(store, "ses_1", 10, ""))
+    assert ack.startswith("ERROR")
+    assert "Retry the same tool call" in ack
+
+
+def test_report_waiting_stamp_failure_asks_for_a_retry():
+    """The stamp is NOT best-effort (unlike the guard stamp): the marker IS
+    the tool's entire product, so a failed write answers the retryable error
+    — and the retry is safe (no partial state meets it)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        aegra.fail_registry_puts = True
+        ack = await _report_waiting(store, "ses_1", 10, "")
+        marker_after_failure = aegra.waiting()
+        aegra.fail_registry_puts = False
+        retry = await _report_waiting(store, "ses_1", 10, "")
+        return ack, marker_after_failure, retry
+
+    ack, marker_after_failure, retry = _run(go())
+    assert ack.startswith("ERROR")
+    assert "Retry the same tool call" in ack
+    assert marker_after_failure is None
+    assert retry.startswith("Recorded")
+    assert aegra.waiting() is not None
+
+
 # -- the late-report agent-error marker (the escape hatch's second position) --
 
 
@@ -593,6 +752,7 @@ def test_tool_schemas_hide_the_context_and_expose_the_contract():
         "test_submit",
         "pr_submit",
         "report_error",
+        "report_waiting",
     }
     for name, tool in tools.items():
         props = tool.input_schema.get("properties") or {}
@@ -607,6 +767,15 @@ def test_tool_schemas_hide_the_context_and_expose_the_contract():
         "deploy_command",
         "pr_number",
         "pr_url",
+    ]
+    assert sorted(tools["report_waiting"].input_schema["properties"]) == [
+        "minutes",
+        "reason",
+    ]
+    # The window is REQUIRED (the agent states the expected wait); the reason
+    # is diagnostic and optional.
+    assert sorted(tools["report_waiting"].input_schema.get("required") or []) == [
+        "minutes"
     ]
     # The reported commands are REQUIRED: the shell stages run what the
     # agents report — no configured command, no default/placeholder.
@@ -630,9 +799,10 @@ def test_tool_descriptions_carry_the_signature_and_the_one_shot_rule():
     about to call: every submit tool's description states its SIGNATURE
     (the parameter names the schema carries) and the ONE-SHOT rule (only the
     FIRST submission is recorded; later ones are refused — point at
-    report_error), and report_error's states its signature, its guard
-    exemption (every stage, callable after a recorded submit) and the
-    escalation outcome."""
+    report_error), report_error's states its signature, its guard exemption
+    (every stage, callable after a recorded submit) and the escalation
+    outcome, and report_waiting's states its signature, the nudge
+    postponement, the guard exemption and the absolute deadline."""
     aegra = FakeAegra()
     store = StoreClient("http://aegra", transport=aegra.transport())
     server = build_server(store)
@@ -673,6 +843,15 @@ def test_tool_descriptions_carry_the_signature_and_the_one_shot_rule():
     assert "even when a later stage consumes the report" in err
     assert "escalation decision point" in err  # the outcome
     assert "STOP working" in err  # stop after calling
+
+    wait = desc_of["report_waiting"]
+    assert "report_waiting(" in wait  # the signature
+    assert "minutes" in wait and "reason" in wait
+    assert "will NOT nudge" in wait  # the effect
+    assert "EVERY stage" in wait  # allowed for every stage
+    assert "NEVER subject to the one-shot guard" in wait  # the exemption
+    assert "repeatable" in wait  # a later call extends/refreshes the window
+    assert "timeout is NOT extended" in wait  # the deadline stays absolute
 
 
 def test_call_without_a_request_context_degrades_gracefully():

@@ -32,9 +32,11 @@ Architecture (``mcp_signals.py`` carries the shared contract):
 Tools (Phase 1): one per agent stage kind — ``plan_submit``,
 ``implement_submit``, ``review_submit`` (structured verdict + findings),
 ``test_submit`` (structured verdict + failed checks), ``pr_submit`` — plus
-``report_error`` (any stage). Phase 2 adds ``ask_user``, multi-plan proposals
-and the read-only info tools; the registry/signal shapes below already carry
-what they need.
+``report_error`` (any stage) and ``report_waiting`` (any stage: the agent
+attests it is waiting on a long-running process, and the in-wait channel
+monitor postpones its idle nudges until the window expires). Phase 2 adds
+``ask_user``, multi-plan proposals and the read-only info tools; the
+registry/signal shapes below already carry what they need.
 
 Run (compose service, or locally)::
 
@@ -65,12 +67,14 @@ from plan_approve_build.mcp_signals import (
     STATUS_ERROR,
     TOOL_KINDS,
     SIGNALS_NS,
+    WAITING_KEY,
     agent_error_payload,
     event_channel,
     complete_payload,
     error_payload,
     now_iso,
     poke_message,
+    waiting_payload,
 )
 
 log = logging.getLogger("plan_approve_build.mcp_server")
@@ -82,7 +86,7 @@ SERVER_NAME = "pipeline"
 
 INSTRUCTIONS = """Pipeline stage reporting.
 
-Chat is not the result. Call your stage's submit tool ONCE when done; only the FIRST submission is recorded and later submissions are refused. If you cannot finish, or the recorded result is wrong, call `report_error`, then stop. Tools are authorized per OpenCode session."""
+Chat is not the result. Call your stage's submit tool ONCE when done; only the FIRST submission is recorded and later submissions are refused. If you cannot finish, or the recorded result is wrong, call `report_error`, then stop. If you are deliberately waiting on a long-running process (a test run, a build), call `report_waiting(minutes)` to postpone the pipeline's nudges — then continue and report when it finishes. Tools are authorized per OpenCode session."""
 
 
 # -- the store client -------------------------------------------------------------
@@ -341,16 +345,85 @@ async def _submit(
     )
 
 
+async def _report_waiting(
+    store: StoreClient,
+    session_id: str | None,
+    minutes: int,
+    reason: str,
+) -> str:
+    """Stamp the calling session's WAITING marker (the ``report_waiting``
+    tool's product): the in-wait channel monitor postpones its corrective
+    nudges until the window expires (``nodes/agents.py:_ChannelMonitor``).
+    Resolution/authorization mirrors :func:`_submit` — the SAME error strings
+    (the agent's recovery affordances are identical); unlike a submit there
+    is NO signal write, NO one-shot guard stamp and NO poke (the marker
+    releases no wait early — the monitor re-reads it on its own cadence).
+    The stamp write is NOT best-effort (unlike the guard stamp): the marker
+    is the tool's entire product, so a failed write answers the retryable
+    error — the agent's retry meets a clean entry, exactly like a failed
+    signal write."""
+    if not session_id:
+        return (
+            "ERROR: no OpenCode session id — cannot identify the reporting stage. "
+            "Do not retry; the pipeline MCP server is not connected as expected."
+        )
+    try:
+        reg = await store.get_item(list(REGISTRY_NS), session_id)
+    except Exception as exc:  # noqa: BLE001 — a store blip is retryable, not fatal
+        log.exception("registry read failed for session %s (report_waiting)", session_id)
+        return (
+            f"ERROR: the pipeline store is unreachable ({_error_detail(exc)}). "
+            "Retry the same tool call."
+        )
+    if not reg or not reg.get("thread_id") or not reg.get("stage_key"):
+        return (
+            f"ERROR: OpenCode session {session_id} is not registered with the "
+            "pipeline. Do not retry; check MCP registration with `opencode mcp list`."
+        )
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        minutes = 0
+    if minutes < 1:
+        return (
+            "NOT RECORDED — `minutes` must be a positive whole number of minutes "
+            "(the expected wait). Resubmit with `minutes` ≥ 1."
+        )
+    marker = waiting_payload(minutes, reason or "")
+    try:
+        await store.put_item(list(REGISTRY_NS), session_id, {**reg, WAITING_KEY: marker})
+    except Exception as exc:  # noqa: BLE001 — the agent retries the call
+        log.exception("waiting stamp write failed for session %s", session_id)
+        return (
+            f"ERROR: the wait could not be recorded (store write failed: "
+            f"{_error_detail(exc)}). Retry the same tool call."
+        )
+    log.info(
+        "waiting recorded: session=%s stage=%s minutes=%d reason=%r",
+        session_id,
+        reg.get("stage_id"),
+        minutes,
+        marker["reason"],
+    )
+    return (
+        f"Recorded — the pipeline will not nudge this stage until {marker['until']} "
+        f"(expected wait: {minutes} minute{'s' if minutes != 1 else ''}). When what "
+        "you are waiting on finishes, continue and report via your stage's submit "
+        "tool — the stage's timeout is NOT extended."
+    )
+
+
 # -- the server ---------------------------------------------------------------------
 
 
 def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -> MCPServer:
-    """The pipeline MCP server: one submit tool per agent stage kind + the
-    error reporter. Tool names are BARE (``plan_submit``) — OpenCode
-    normalizes them as ``<server>_<tool>`` under the registered server name
-    (``pipeline``), which is what the prompt templates reference. The
-    ``publisher`` (event bus) is best-effort: every tool pokes the waiting
-    node after its store write."""
+    """The pipeline MCP server: one submit tool per agent stage kind, the
+    error reporter and the waiting reporter. Tool names are BARE
+    (``plan_submit``) — OpenCode normalizes them as ``<server>_<tool>`` under
+    the registered server name (``pipeline``), which is what the prompt
+    templates reference. The ``publisher`` (event bus) is best-effort: every
+    signal-writing tool pokes the waiting node after its store write (the
+    waiting stamp pokes nothing — it releases no wait early)."""
     server = MCPServer(name=SERVER_NAME, instructions=INSTRUCTIONS)
 
     @server.tool()
@@ -484,6 +557,23 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
             error_payload(message, kind or "fatal"),
             publisher,
         )
+
+    @server.tool()
+    async def report_waiting(
+        minutes: int,
+        reason: str = "",
+        ctx: Context = None,  # type: ignore[assignment]  # SDK-injected by annotation
+    ) -> str:
+        """Postpone the pipeline's nudges while you wait on a long-running process.
+        Signature: `report_waiting(minutes: int, reason: string)` — `minutes` is the
+        expected wait in minutes (≥ 1); `reason` says what you are waiting on (e.g.
+        "live test suite running"). The pipeline will NOT nudge you to report until
+        the window expires — an idle session mid-wait is not mistaken for a forgotten
+        report. When what you wait on finishes, CONTINUE and report via your stage's
+        submit tool as usual; the stage's timeout is NOT extended. Allowed for EVERY
+        stage, NEVER subject to the one-shot guard, and repeatable (a later call
+        extends/refreshes the window)."""
+        return await _report_waiting(store, _session_id(ctx), minutes, reason)
 
     @server.custom_route("/health", methods=["GET"])
     async def health(_request):  # pragma: no cover — trivial

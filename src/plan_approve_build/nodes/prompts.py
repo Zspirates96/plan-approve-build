@@ -309,7 +309,11 @@ def nudge_prompt(kind: str | None) -> str:
         f"{NUDGE_MARKER} — you went idle without reporting this stage.\n\n"
         f"Your stage result IS the report: call {tool_text} now with the "
         f"final output (or `report_error` — `pipeline_report_error` — if you "
-        f"cannot complete). Do not end your turn without reporting."
+        f"cannot complete). Do not end your turn without reporting. If you "
+        f"are deliberately waiting on a long-running process (e.g. a test "
+        f"run), call `pipeline_report_waiting(minutes)` with the expected "
+        f"wait to postpone these nudges — then continue and report when it "
+        f"finishes."
     )
 
 

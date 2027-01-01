@@ -17,6 +17,9 @@ What only this proves:
 - the ``submitted_at`` stamp round-trips through the real store API under the
   real user scoping (``users/anonymous/...``) — the same namespace the node's
   ``_register_stage_session`` rewrite (the guard reset) lands in;
+- the ``report_waiting`` attestation round-trips the same way: the registry
+  stamp (the nudge postponement's carrier), the repeatable window, and the
+  unregistered refusal — all under the real protocol and the real scoping;
 - the server ``INSTRUCTIONS`` (what a connecting agent reads at initialize)
   carry the one-report rule;
 - the registration check still shadows the guard: an unregistered session
@@ -37,6 +40,7 @@ import asyncio
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import httpx2
@@ -212,14 +216,16 @@ def mcp_url(stack):
 
 def test_initialize_advertises_the_one_report_rule(mcp_url):
     """The INSTRUCTIONS change reaches the agent: what a connecting client
-    reads at initialize carries the one-report rule and the report_error
-    escape hatch, and the tool surface is the six bare names."""
+    reads at initialize carries the one-report rule, the report_error escape
+    hatch and the report_waiting postponement, and the tool surface is the
+    seven bare names."""
     init, _ = _run(_call_tools(mcp_url, []))
     instructions = init.instructions or ""
     assert "Call your stage's submit tool ONCE" in instructions
     assert "FIRST submission is recorded" in instructions
     assert "later submissions are refused" in instructions
     assert "report_error" in instructions
+    assert "report_waiting" in instructions
 
     # The tool list rides the same protocol (the unit suite checks schemas
     # in-process; this pins them over the wire).
@@ -246,6 +252,7 @@ def test_initialize_advertises_the_one_report_rule(mcp_url):
         "test_submit",
         "pr_submit",
         "report_error",
+        "report_waiting",
     }
 
 
@@ -303,6 +310,15 @@ def test_tool_descriptions_carry_the_contract_over_the_wire(mcp_url):
     assert "NEVER subject to the one-shot guard" in err  # the exemption
     assert "escalation decision point" in err  # the outcome
     assert "STOP working" in err  # stop after calling
+
+    wait = descs["report_waiting"]
+    assert "report_waiting(" in wait  # the signature
+    assert "minutes" in wait and "reason" in wait
+    assert "will NOT nudge" in wait  # the effect
+    assert "EVERY stage" in wait  # allowed for every stage
+    assert "NEVER subject to the one-shot guard" in wait  # the exemption
+    assert "repeatable" in wait  # a later call extends/refreshes the window
+    assert "timeout is NOT extended" in wait  # the deadline stays absolute
 
 
 def test_first_submit_records_then_second_is_refused(mcp_url, stack):
@@ -460,6 +476,67 @@ def test_report_error_escape_hatch_over_the_real_protocol(mcp_url, stack):
         assert after.startswith("Recorded"), after
     finally:
         _sweep(stack, thread_id, ["ses_guard_3", "ses_guard_4"])
+
+
+def test_report_waiting_stamps_the_registry_over_the_real_protocol(mcp_url, stack):
+    """The waiting attestation over the real protocol and the real store: the
+    registered session's ``report_waiting`` call stamps the ``waiting``
+    marker on its OWN registry entry (every registration field preserved, NO
+    guard stamp, NO signal), a repeat call REPLACES the window (repeatable,
+    never one-shot), and an unregistered session cannot wait."""
+    thread_id = stack.create_thread()
+    try:
+        _register(stack, "ses_wait_1", thread_id)
+
+        async def go():
+            _, (ack,) = await _call_tools(
+                mcp_url,
+                [
+                    (
+                        "ses_wait_1",
+                        "report_waiting",
+                        {"minutes": 20, "reason": "live test run"},
+                    )
+                ],
+            )
+            reg = _registry_item(stack, "ses_wait_1")
+            _, (ack2,) = await _call_tools(
+                mcp_url,
+                [("ses_wait_1", "report_waiting", {"minutes": 5})],
+            )
+            reg2 = _registry_item(stack, "ses_wait_1")
+            _, (refused,) = await _call_tools(
+                mcp_url,
+                [("ses_stranger_wait", "report_waiting", {"minutes": 5})],
+            )
+            return ack, reg, ack2, reg2, refused
+
+        ack, reg, ack2, reg2, refused = _run(go())
+        assert ack.startswith("Recorded"), ack
+        marker = (reg or {}).get("waiting")
+        assert marker is not None
+        assert marker["minutes"] == 20
+        assert marker["reason"] == "live test run"
+        # The window end is an ABSOLUTE instant ~20 minutes out.
+        until = datetime.fromisoformat(marker["until"])
+        assert until > datetime.now(timezone.utc) + timedelta(minutes=19)
+        assert until < datetime.now(timezone.utc) + timedelta(minutes=21)
+        # Every registration field survived the stamp; no guard, no signal.
+        assert reg["session"] == "ses_wait_1"
+        assert reg["thread_id"] == str(thread_id)
+        assert reg["kind"] == "test"
+        assert not reg.get("submitted_at")
+        assert _signal_item(stack, thread_id) is None
+        # Repeatable: the second call REPLACED the window (no one-shot guard).
+        assert ack2.startswith("Recorded"), ack2
+        assert reg2["waiting"]["minutes"] == 5
+        assert reg2["waiting"]["reason"] == ""
+        # The registration check still shadows the tool: an unknown session
+        # id cannot postpone anything.
+        assert refused.startswith("ERROR"), refused
+        assert "not registered" in refused
+    finally:
+        _sweep(stack, thread_id, ["ses_wait_1"])
 
 
 def test_late_report_writes_the_agent_error_marker(mcp_url, stack):

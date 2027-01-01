@@ -98,6 +98,7 @@ from plan_approve_build.mcp_signals import (
     STATUS_DELETED,
     STATUS_ERROR,
     STATUS_STOPPED,
+    WAITING_KEY,
     event_channel,
     poke_message,
 )
@@ -676,6 +677,50 @@ def _read_halt(services: Any, thread_id: str | None) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _read_waiting(services: Any, session_id: str | None) -> dict | None:
+    """The session's WAITING marker (``mcp_registry_ns/<session_id>`` ->
+    ``waiting`` — stamped by the pipeline MCP's ``report_waiting`` tool on the
+    session's OWN registry entry): the agent attests it is waiting on a
+    long-running process, so the channel monitor postpones its corrective
+    nudges until the marker's ``until`` instant. Same contract as
+    :func:`_read_halt`: ``None`` when absent, unreadable, or carrying no
+    well-formed marker — a store blip reads as "no wait" (the monitor
+    degrades to its pre-marker behavior, NEVER the reverse: garbage never
+    suppresses a nudge)."""
+    ns = getattr(services, "mcp_registry_ns", None)
+    store = getattr(services, "store", None)
+    if store is None or ns is None or not session_id:
+        return None
+    try:
+        item = store.get(tuple(ns), str(session_id))
+    except Exception:  # noqa: BLE001 — no marker; the nudge logic degrades to nudging
+        return None
+    value = getattr(item, "value", None) if item is not None else None
+    if not isinstance(value, dict):
+        return None
+    marker = value.get(WAITING_KEY)
+    return marker if isinstance(marker, dict) else None
+
+
+def _waiting_active(marker: dict | None) -> bool:
+    """True while a WAITING marker's ``until`` instant lies in the future
+    (the nudge window is open). A missing marker, a missing/unparseable
+    ``until``, or a naive timestamp (assumed UTC — :func:`now_iso` writes
+    tz-aware instants) degrades to False: the monitor nudges as before."""
+    if not marker:
+        return False
+    raw = str(marker.get("until") or "")
+    if not raw:
+        return False
+    try:
+        until = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) < until
+
+
 def _check_halt(services: Any, thread_id: str | None) -> None:
     """Raise on the thread's halt marker (Stop -> :class:`StageStopped`,
     Delete -> :class:`ThreadDeleted`). Called on every store-check iteration
@@ -839,7 +884,13 @@ class _ChannelMonitor:
          session (the catalog never refreshes in place, so a session whose
          bus died cannot be healed by waiting).
        - connected: the tools are there and the agent simply sat idle without
-         calling one — send the corrective nudge (:func:`
+         calling one — BUT the session's WAITING marker is checked FIRST (its
+         OWN registry entry's ``waiting`` stamp — the agent's ``report_waiting``
+         attestation that it is waiting on a long-running process, e.g. a live
+         test): while the window lies in the future the corrective nudge is
+         POSTPONED (the attestation covers the NUDGE only — the dead-bus
+         verdict above is untouched, and the stage's deadline is absolute).
+         No open wait on file → send the corrective nudge (:func:`
          plan_approve_build.nodes.prompts.nudge_prompt`, a NEW message id, so
          the crash-recovery intent marker follows it and "never send twice"
          stays untouched). UNCAPPED by design: the stage's deadline bounds
@@ -889,6 +940,10 @@ class _ChannelMonitor:
         self._client: Any = None
         self._session_id: str | None = None
         self._next_check = 0.0
+        # Edge-triggered log flag: the WAITING postponement is announced ONCE
+        # when it engages (every skipped tick would spam), re-armed whenever
+        # the window closes (expired, cleared, or a replacement rebinds).
+        self._wait_logged = False
 
     def bind(self, client: Any, session_id: str | None) -> None:
         """Point the monitor at the CURRENT session (a restart replaces it —
@@ -899,6 +954,9 @@ class _ChannelMonitor:
         self._client = client
         self._session_id = str(session_id) if session_id else None
         self._next_check = time.monotonic() + self._interval
+        # A replacement session's registry entry is FRESH (no waiting stamp):
+        # the flag re-arms with it.
+        self._wait_logged = False
 
     def tick(self) -> None:
         """One monitor cycle — called from every wait-loop iteration after
@@ -938,6 +996,28 @@ class _ChannelMonitor:
                 f"{self._session_id} sits idle without a report — the agent's "
                 f"report calls cannot land"
             )
+        # The agent attested it is WAITING on something (its ``report_waiting``
+        # call stamped the session's registry entry): the corrective nudge is
+        # postponed until the window expires. The channel-down verdict above
+        # is deliberately untouched (the attestation covers the nudge only),
+        # and the stage's deadline is absolute — the postponement never
+        # extends it. A missing/malformed marker degrades to "no wait" (the
+        # monitor nudges as before — garbage never suppresses).
+        marker = _read_waiting(self._services, self._session_id)
+        if _waiting_active(marker):
+            if not self._wait_logged:
+                self._wait_logged = True
+                log.info(
+                    "stage session %s (role '%s') sits idle but WAITING on "
+                    "something (report_waiting: %s minute(s), until %s) — "
+                    "nudges postponed",
+                    self._session_id,
+                    self._role,
+                    (marker or {}).get("minutes"),
+                    (marker or {}).get("until"),
+                )
+            return
+        self._wait_logged = False
         self._nudge()
 
     def _nudge(self) -> None:

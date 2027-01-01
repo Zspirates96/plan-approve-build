@@ -16,7 +16,12 @@ side ever calls the other directly:
   the same session is refused (NOT RECORDED) instead of silently overwriting
   the signal the waiting node has already taken. The node's per-run
   re-registration (``_register_stage_session``) rewrites the entry fresh,
-  clearing the guard for the next round. A REPLACED session's entry (the
+  clearing the guard for the next round. The ``report_waiting`` tool stamps
+  the same entry with :data:`WAITING_KEY` — the agent's attestation that it
+  is waiting on a long-running process, so the in-wait channel monitor
+  postpones its corrective nudges until the window expires (the stamp carries
+  an absolute ``until`` instant; expiry is implicit — a stale marker is
+  inert, and the next re-registration clears it). A REPLACED session's entry (the
   channel-outage restart — ``run_stage_agent``'s recycle loop) is deleted
   best-effort the moment its session dies (``_unregister_stage_session`` —
   a store blip never breaks the replacement); otherwise entries persist for
@@ -37,7 +42,7 @@ through the Aegra store HTTP API, which scopes by the authenticated identity
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 # Relative namespaces (user-scoped by the callers):
@@ -137,6 +142,20 @@ def poke_message(status: str, stage_key: str | None = None) -> dict[str, Any]:
     the body is for debuggability, never parsed (the store is the truth)."""
     return {"status": status, "stage_key": stage_key, "at": now_iso()}
 
+# The registry stamp field of the WAITING marker (the ``report_waiting``
+# tool's product): the agent attests it is waiting on a long-running process
+# (a live test run, a build), so the in-wait channel monitor
+# (nodes/agents.py:_ChannelMonitor) POSTPONES its corrective nudge until the
+# window expires. Shape: ``{until, minutes, reason, at}`` — ``until`` an
+# absolute ISO-8601 UTC instant computed on the MCP server's clock (the
+# monitor compares it against its own; minute granularity absorbs the skew).
+# The attestation covers the NUDGE only: the monitor's dead-bus session
+# replacement, the halt markers and the stage's deadline are untouched.
+# Expiry is implicit (instant comparison — a stale marker is inert); every
+# ``run_stage_agent`` re-registration rewrites the entry fresh, clearing the
+# stamp for the next round.
+WAITING_KEY = "waiting"
+
 # MCP tool name -> the stage kind it belongs to (``None``: ANY registered
 # stage may call it). The server validates the calling session's registered
 # kind against this — a plan session calling ``review_submit`` is refused.
@@ -147,6 +166,7 @@ TOOL_KINDS: dict[str, str | None] = {
     "test_submit": "test",
     "pr_submit": "pr",
     "report_error": None,
+    "report_waiting": None,
 }
 
 
@@ -251,4 +271,24 @@ def agent_error_payload(
         "stage_id": stage_id,
         "stage_key": stage_key,
         "at": now_iso(),
+    }
+
+
+def waiting_payload(minutes: int, reason: str) -> dict[str, Any]:
+    """The WAITING marker :data:`WAITING_KEY` carries on the registry entry:
+    the nudges are postponed until ``until`` — an ABSOLUTE ISO-8601 UTC
+    instant computed HERE (the MCP server's clock), because the consumer
+    (the in-wait channel monitor) compares it against its own clock and the
+    write side is the only one that knows the requested window.
+    ``minutes`` is the requested window (validated by the tool), ``reason``
+    is diagnostic only — what the agent waits on (it rides into the server
+    log and the ack, never into any verdict). Callers validate
+    ``minutes >= 1`` BEFORE building (the builder trusts its input)."""
+    now = datetime.now(timezone.utc)
+    until = now + timedelta(minutes=int(minutes))
+    return {
+        "until": until.isoformat(timespec="seconds"),
+        "minutes": int(minutes),
+        "reason": (reason or "").strip(),
+        "at": now.isoformat(timespec="seconds"),
     }

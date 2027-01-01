@@ -14,7 +14,9 @@ import base64
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -25,6 +27,7 @@ from langgraph.types import Command
 from mock_opencode import FakeStore as _FakeStore
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
+from plan_approve_build.mcp_signals import WAITING_KEY, waiting_payload
 from plan_approve_build.nodes.agents import (
     CODEGRAPH_INIT_TIMEOUT_SECS,
     _init_codegraph,
@@ -6253,6 +6256,189 @@ def test_channel_down_is_the_opencode_error_class():
 
     assert McpChannelDown.error_class == "opencode"
     assert _error_class(McpChannelDown("bus down")) == "opencode"
+
+
+# --------------------------------------------------------------------------
+# The WAITING attestation (the pipeline MCP's report_waiting tool): an agent
+# waiting on a long-running process stamps its OWN registry entry (the
+# server writes the marker); the channel monitor POSTPNES its corrective
+# nudge while the window lies in the future. The attestation covers the
+# NUDGE only — the dead-bus replacement, the halt markers and the stage's
+# deadline are untouched. The store double below simulates the server's
+# stamp landing right after the session's registration.
+# --------------------------------------------------------------------------
+
+
+class _WaitingRegistryStore:
+    """Delegates every store call; REGISTRY-namespace writes additionally
+    carry a WAITING marker — the simulation of the agent's ``report_waiting``
+    call landing right after the session's registration (the marker the MCP
+    server stamps on the entry)."""
+
+    def __init__(self, inner, registry_ns, marker):
+        self._inner = inner
+        self._registry_ns = tuple(registry_ns)
+        self._marker = marker
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def put(self, namespace, key, value):
+        if tuple(namespace) == self._registry_ns and isinstance(value, dict):
+            value = {**value, WAITING_KEY: self._marker}
+        return self._inner.put(namespace, key, value)
+
+
+def test_channel_monitor_postpones_the_nudge_while_the_agent_waits():
+    """Idle + no report + pipeline CONNECTED + an OPEN wait window (the
+    agent's report_waiting attestation) -> the corrective nudge is
+    POSTPONED: the stage times out plainly (no nudge counter in the message)
+    instead of interrupting a legitimate wait on a long-running process."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, run_stage_agent
+
+    services, mock, _gh = _monitor_services(agent_timeout=1)
+    mock.silent_prompts_remaining = 1  # the agent never reports
+    services.store = _WaitingRegistryStore(
+        services.store, services.mcp_registry_ns, waiting_payload(60, "live test run")
+    )
+
+    with pytest.raises(AgentSignalTimeout) as excinfo:
+        run_stage_agent(
+            {"sessions": {}}, services, role="dev", stage_id="implement",
+            prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-waiting",
+        )
+    assert mock.nudges == []
+    message = str(excinfo.value)
+    assert "nudged" not in message and "restarted" not in message
+
+
+def test_channel_monitor_nudges_once_the_wait_window_expires():
+    """The window is an INSTANT comparison: a marker whose ``until`` already
+    lies in the past suppresses nothing — the nudge fires exactly like an
+    un-waited idle session (and the nudged agent's reply is the report)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    mock.silent_prompts_remaining = 1  # the stage prompt does NOT report
+    mock.nudge_reports_after = 1  # the nudge DOES report
+    expired = {
+        "until": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(
+            timespec="seconds"
+        ),
+        "minutes": 60,
+        "reason": "stale wait",
+    }
+    services.store = _WaitingRegistryStore(
+        services.store, services.mcp_registry_ns, expired
+    )
+
+    text, _payload, _updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-wait-expired",
+    )
+    assert len(mock.nudges) == 1
+    assert text == "Re-reporting now."
+
+
+def test_waiting_marker_never_suppresses_the_channel_down_verdict():
+    """The attestation covers the NUDGE only: an idle agent on a DEAD bus
+    with an open wait window is still REPLACED (its report calls cannot land
+    — waiting on the test would strand the stage behind a dead channel)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    mock.silent_prompts_remaining = 1  # the first prompt does NOT report
+    # The monitor's registry read sees the bus dead; the restart gate's read
+    # (and every later read) sees it connected again.
+    mock.mcp_status_callable = lambda: "failed" if mock.mcp_reads == 2 else None
+    services.store = _WaitingRegistryStore(
+        services.store, services.mcp_registry_ns, waiting_payload(60, "live test run")
+    )
+
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-waiting-dead-bus",
+    )
+    # The replacement happened despite the open window (the nudge-only scope).
+    new_sid = updates["sessions"]["implement"]
+    assert len(mock.sessions) == 1
+    assert new_sid in mock.sessions
+    first_prompt = mock.sessions[new_sid]["prompts"][0]
+    assert "<recycle-note>" in first_prompt
+
+
+def test_malformed_waiting_marker_never_suppresses_the_nudge():
+    """The degradation rule: garbage never suppresses — a marker whose
+    ``until`` cannot be parsed reads as "no wait" and the nudge fires as
+    before (the store is never trusted to silence the monitor silently)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    mock.silent_prompts_remaining = 1  # the stage prompt does NOT report
+    mock.nudge_reports_after = 1  # the nudge DOES report
+    services.store = _WaitingRegistryStore(
+        services.store, services.mcp_registry_ns, {"until": "not-a-timestamp"}
+    )
+
+    text, _payload, _updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="implement",
+        prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-waiting-malformed",
+    )
+    assert len(mock.nudges) == 1
+    assert text == "Re-reporting now."
+
+
+def test_waiting_marker_parsing_degrades_to_no_wait():
+    """The window read is PURE and forgiving: an open window suppresses; an
+    expired, malformed or missing marker never does; a naive timestamp is
+    read as UTC (the writer always stamps tz-aware instants); a store blip
+    reads as "no wait" (the monitor degrades to nudging, never the reverse)."""
+    from plan_approve_build.nodes.agents import _read_waiting, _waiting_active
+
+    class _StubServices:
+        mcp_registry_ns = ("users", "anonymous", "pipeline", "mcp", "registry")
+
+        def __init__(self, entry, *, raises=False):
+            self._entry = entry
+            self._raises = raises
+            self.store = self
+
+        def get(self, namespace, key):
+            if self._raises:
+                raise RuntimeError("store blip")
+            if self._entry is None:
+                return None
+            return SimpleNamespace(key=key, value=self._entry)
+
+    future = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    ).isoformat(timespec="seconds")
+    past = (
+        datetime.now(timezone.utc) - timedelta(seconds=1)
+    ).isoformat(timespec="seconds")
+    naive_future = (
+        (datetime.now(timezone.utc) + timedelta(hours=2)).replace(tzinfo=None).isoformat()
+    )
+
+    marker = _read_waiting(_StubServices({WAITING_KEY: {"until": future}}), "ses_x")
+    assert marker is not None and _waiting_active(marker)
+    assert not _waiting_active(
+        _read_waiting(_StubServices({WAITING_KEY: {"until": past}}), "ses_x")
+    )
+    assert not _waiting_active(
+        _read_waiting(_StubServices({WAITING_KEY: {"until": "nope"}}), "ses_x")
+    )
+    # A naive instant is read as UTC — the writer (now_iso/waiting_payload)
+    # always stamps tz-aware values, so this only guards a hand-edited entry.
+    assert _waiting_active(
+        _read_waiting(_StubServices({WAITING_KEY: {"until": naive_future}}), "ses_x")
+    )
+    # No marker / malformed entry / store blip -> "no wait" (the nudge fires).
+    assert _read_waiting(_StubServices(None), "ses_x") is None
+    assert _read_waiting(_StubServices({}), "ses_x") is None
+    assert _read_waiting(_StubServices({WAITING_KEY: "garbage"}), "ses_x") is None
+    assert _read_waiting(_StubServices(None, raises=True), "ses_x") is None
+    assert not _waiting_active(None)
 
 
 def _recording_client(seen: dict, payload: Any, status: int = 204) -> OpenCodeClient:
