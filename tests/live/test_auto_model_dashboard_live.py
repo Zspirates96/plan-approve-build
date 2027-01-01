@@ -773,3 +773,20 @@ def test_all_idle_probes_fail_fallback_is_silent(page, stack, _client, cleanup):
         assert forbidden not in body, forbidden
     # The old banner was a p[role='status'] — no status element remains.
     assert page.locator("p[role='status']").count() == 0
+
+    # Mobile safety (dashboard AGENTS.md): at 360 px the thread page keeps
+    # rendering with NO sideways page scroll — the removed banner was a
+    # flex-wrap block of the stack above the gate card; its absence must
+    # not shift the layout sideways.
+    page.set_viewport_size({"width": 360, "height": 844})
+    try:
+        page.reload()
+        page.wait_for_selector("h1", timeout=30_000)
+        page.wait_for_selector("h2:has-text('Gate:')", timeout=30_000)
+        scroll = page.evaluate(
+            "() => ({w: document.documentElement.scrollWidth, "
+            "c: document.documentElement.clientWidth})"
+        )
+        assert scroll["w"] <= scroll["c"] + 1, f"horizontal page scroll: {scroll}"
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})
