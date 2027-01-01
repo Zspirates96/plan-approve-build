@@ -70,12 +70,15 @@ the OpenCode API) drive the tests:
   "name"?: ...}, ...]}`` scripts the REGISTERED model list ``GET
   /api/model`` answers (the Settings page's checkbox source via the
   dashboard proxy; empty by default).
-- ``POST /_mock/pairing`` — ``{"supported": bool}``: scripts whether the
-  server HAS the pairing API behind the session-link token exchange
-  (``POST /api/pair`` minting a single-use code + ``GET /auth/connect/<code>``
-  redeeming it for a session token — issue #7); ``false`` makes ``/api/pair``
-  answer 404, like a server without the pairing routes (the session-link
-  fallback tests). Default: supported; ``/_mock/reset`` restores it.
+- ``POST /_mock/pairing`` — ``{"supported": bool, "envelope": bool}``:
+  scripts whether the server HAS the pairing API behind the session-link
+  token exchange (``POST /api/pair`` minting a single-use code +
+  ``GET /auth/connect/<code>`` redeeming it for a session token — issue #7);
+  ``supported: false`` makes ``/api/pair`` answer 404, like a server without
+  the pairing routes (the session-link fallback tests). ``envelope: true``
+  wraps the pairing answers in the OpenCode ``{ data: ... }`` envelope the
+  server uses on its session routes (the dashboard proxy unwraps it).
+  Defaults: supported, bare answers; ``/_mock/reset`` restores both.
 - ``POST /_mock/reset``  — clear all recorded state + rules (the
   per-test fixture calls it so tests never see each other's sessions).
 
@@ -235,6 +238,7 @@ class MockServerApp:
         # /_mock/pairing scripting knob.
         self.pairing_codes: dict[str, str] = {}
         self.pairing_supported = True
+        self.pairing_envelope = False
 
     # -- control endpoints ----------------------------------------------------
 
@@ -325,10 +329,11 @@ class MockServerApp:
         # previous test's scripted model set never leaks into the next.
         m.models = []
         # The pairing state (issue #7): outstanding codes cleared, support
-        # restored so a previous test's fallback scripting never leaks into
-        # the next.
+        # and envelope shape restored so a previous test's scripting never
+        # leaks into the next.
         self.pairing_codes = {}
         self.pairing_supported = True
+        self.pairing_envelope = False
         # The signal bus's reported commands (what the mocked implement/pr
         # agents submit) reset to the defaults: a test that scripted a
         # custom one via /_mock/bus never leaks it into the next.
@@ -460,9 +465,22 @@ class MockServerApp:
                     send, 400, {"error": "supported must be a boolean"}
                 )
                 return
+            envelope = payload.get("envelope", False)
+            if not isinstance(envelope, bool):
+                await self._send_json(
+                    send, 400, {"error": "envelope must be a boolean"}
+                )
+                return
             self.pairing_supported = supported
+            self.pairing_envelope = envelope
             await self._send_json(
-                send, 200, {"ok": True, "supported": self.pairing_supported}
+                send,
+                200,
+                {
+                    "ok": True,
+                    "supported": self.pairing_supported,
+                    "envelope": self.pairing_envelope,
+                },
             )
             return
         if path == "/_mock/reset" and method == "POST":
@@ -565,8 +583,9 @@ class MockServerApp:
         # /auth/connect/<code> redeems it for a session token (the real
         # server answers JSON when the request does not accept HTML — the
         # dashboard proxy always does). /_mock/pairing scripts the server
-        # WITHOUT the pairing routes (404). These MUST be checked before the
-        # delegation below — MockOpenCode has no such routes.
+        # WITHOUT the pairing routes (404) and the ``{ data: ... }`` envelope
+        # shape. These MUST be checked before the delegation below —
+        # MockOpenCode has no such routes.
         if path == "/api/pair" and method == "POST":
             if not self.pairing_supported:
                 await self._send_json(send, 404, {"error": "not found"})
@@ -583,7 +602,10 @@ class MockServerApp:
                 return
             code = f"pair-{uuid.uuid4().hex}"
             self.pairing_codes[code] = f"ses-token-{uuid.uuid4().hex}"
-            await self._send_json(send, 200, {"code": code, "expires_in": 300})
+            pair_answer: dict = {"code": code, "expires_in": 300}
+            if self.pairing_envelope:
+                pair_answer = {"data": pair_answer}
+            await self._send_json(send, 200, pair_answer)
             return
         m_pair = re.fullmatch(r"/auth/connect/([^/]+)", path)
         if m_pair and method == "GET":
@@ -595,7 +617,10 @@ class MockServerApp:
                     send, 401, {"error": "Pairing link expired or already used"}
                 )
                 return
-            await self._send_json(send, 200, {"token": token})
+            connect_answer: dict = {"token": token}
+            if self.pairing_envelope:
+                connect_answer = {"data": connect_answer}
+            await self._send_json(send, 200, connect_answer)
             return
 
         # OpenCode API — delegate to the mock (same routing the unit
