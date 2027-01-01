@@ -29,7 +29,11 @@ migration paths only a RUNNING system + a browser expose:
 - the "no model selected" warning is mobile-safe at 360px (the AGENTS.md
   rule: no sideways page scroll, the text wraps);
 - the gate card's picker HIDES the "auto" option when the curated list is
-  EMPTY (issue point 8 — the option would promise a choice that isn't there).
+  EMPTY (issue point 8 — the option would promise a choice that isn't there);
+- when every idle model's availability probe fails, the least-loaded
+  fallback still places the stage (tie -> priority order) and the thread
+  page renders it SILENTLY — no degraded-load warning banner copy anywhere
+  (issue #11).
 
 Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
 ``aegra serve``, dashboard from the checkout under test). The mock's
@@ -710,10 +714,12 @@ def test_auto_option_hidden_when_curated_list_empty(page, stack, _client, cleanu
 # --------------------------------------------------------------------------
 
 
-def test_all_idle_probes_fail_fallback_is_silent(stack, _client, cleanup):
+def test_all_idle_probes_fail_fallback_is_silent(page, stack, _client, cleanup):
     """Both curated models idle but their availability probes fail -> the
     least-loaded fallback still selects a model. The tie on active count is
-    broken by priority, and no warning state channel is written."""
+    broken by priority, and no warning state channel is written. This is the
+    EXACT scenario the removed banner quoted ("no idle model is usable right
+    now ...") — the thread page must render the placement SILENTLY."""
     threads, items = cleanup
     _put(_client, META_NS, "models", {"models": [MODEL_A, MODEL_B]})
     items.append((META_NS, "models"))
@@ -741,7 +747,29 @@ def test_all_idle_probes_fail_fallback_is_silent(stack, _client, cleanup):
     assert "model_warning" not in values
     plan_session = values["sessions"]["plan"]
     state = stack.mock_state()
+    # Tie on active count (both zero) -> priority order puts the stage on
+    # MODEL_A. Derived from the seeded constant (this module's MODEL_A is
+    # acme/alpha — the id is NOT the sibling resolver module's auto-a).
+    _provider, _model_id = MODEL_A.split("/", 1)
     assert state["sessions"][plan_session]["model"] == {
-        "providerID": "acme",
-        "id": "auto-a",
+        "providerID": _provider,
+        "id": _model_id,
     }
+
+    # The thread page renders the SILENT placement (issue #11's exact
+    # scenario — this is where the old banner quoted "no idle model is
+    # usable right now"): the page renders normally (header + gate card up)
+    # and NO degraded-load warning copy appears anywhere.
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("h1", timeout=30_000)
+    page.wait_for_selector("h2:has-text('Gate:')", timeout=30_000)
+    body = page.locator("body").inner_text() or ""
+    for forbidden in (
+        "Auto model selection",
+        "no idle model is usable",
+        "every model on the server is busy",
+        "lightest load",
+    ):
+        assert forbidden not in body, forbidden
+    # The old banner was a p[role='status'] — no status element remains.
+    assert page.locator("p[role='status']").count() == 0
