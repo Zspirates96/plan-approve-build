@@ -2258,11 +2258,22 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
   Best-effort (failures toast, never block a deletion); removal is forced —
   uncommitted work is lost by design, the merged PR is the record.
 - **Session links + live model metadata** (`lib/session-links.ts`,
-  `components/stage-sessions.tsx`): every agent-stage panel carries a deep
-  link that opens its OpenCode session in the server's web UI
+  `components/stage-sessions.tsx`,
+  `app/api/servers/session-token/route.ts`): every agent-stage panel carries
+  a deep link that opens its OpenCode session in the server's web UI
   (`<origin>/server/<base64url(origin)>/session/<id>` — the server key is
   computed from the origin the link is opened with, matching how the web app
-  registers itself) plus a Copy-password button for the UI's sign-in panel.
+  registers itself). A plain click opens the link SIGNED IN (issue #7): the
+  same-origin proxy exchanges the role server's password through OpenCode's
+  pairing API (`POST /api/pair` -> `GET /auth/connect/<code>` -> a single-use
+  session token) and appends it to the deep link as an `auth_token` query
+  parameter — the web app consumes it at startup and strips it from the
+  address bar, so no password is ever pasted. The server PASSWORD itself
+  never rides a URL, and every click mints a fresh token; when the exchange
+  is impossible or fails (no stored password, a stale password, a server
+  without the pairing API) the click falls back to the plain deep link + the
+  UI's sign-in panel — the Copy-password button beside the link is that
+  fallback (the password changes on every `opencode serve` restart).
   Machine-local configured hosts (loopback, Docker's `host.docker.internal`
   alias) are rewritten to the dashboard's own page hostname before the key is
   computed, so links work from any machine the dashboard is reachable from.
@@ -2295,6 +2306,9 @@ Other API routes: `/api/login`, `/api/logout`, `/api/github/repos` (the repo
 curation list), `/api/github/test`, `/api/servers/models`, `/api/servers/test`,
 `/api/servers/active-sessions` (the warning re-check's Basic-auth active-session
 listing — session routes only, never a model generation),
+`/api/servers/session-token` (the session-link pairing exchange — the
+configured server's url + password in, a single-use `auth_token` credential
+out via OpenCode's pairing API; never logs a secret, never redirects),
 `/api/thread-id` (the numeric thread-id allocator for the new-issue flow —
 reads `pipeline/meta` → `thread_seq`, increments past any number whose thread
 already exists, persists the next value at allocation time),

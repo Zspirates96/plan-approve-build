@@ -35,7 +35,16 @@ belong to the dev stack; never point these tests at it:
        $env:POSTGRES_USER="pab_it"; $env:POSTGRES_PASSWORD="pab_it";
        $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433";
        $env:POSTGRES_DB="pab_it"; $env:AUTH_TYPE="noop"; $env:PORT="2097";
-       $env:REDIS_BROKER_ENABLED="false"
+       $env:REDIS_BROKER_ENABLED="false";
+       # The backend FAILS LOUDLY at provisioning without BOTH (every
+       # agent-stage test would escalate): opencode/mcp_config.py names the
+       # missing one before any PUT. The mock-based stack never DIALS the
+       # URL — the mock answers /api/mcp ``connected`` and the agents report
+       # through the mock's signal bus — so any valid http(s) URL + any
+       # non-empty secret work (a real stack uses the pipeline MCP service's
+       # address + its shared bearer, see .env.example).
+       $env:PAB_MCP_URL="http://pab-host:2027/mcp";
+       $env:MCP_AUTH_TOKEN="test-stack-token"
        uv run aegra db upgrade
        uv run aegra serve --port 2097
 

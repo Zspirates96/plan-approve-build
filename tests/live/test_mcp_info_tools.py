@@ -182,6 +182,48 @@ def _sweep(stack) -> None:
         _delete_item(stack, REGISTRY_NS, sid)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _hermetic_store(_client: httpx.Client):
+    """A clean slate for the GLOBAL mirror the listing counts.
+
+    ``list_issues`` reads the derived mirror of EVERY pipeline thread/draft —
+    leftovers from earlier live modules (a leaked draft, a gate-paused
+    thread: every module's teardown is best-effort, and a failed run's
+    cleanup never runs) would pollute the "N issues match" counts and the
+    row ordering. Sweep BEFORE the module's tests — the isolation rule
+    ``test_queue_live``/``test_issue_stop_edit`` apply per test; the counting
+    module needs it once, module-wide. A raw thread delete does NOT sweep
+    the derived mirror items (the dashboard's delete flow does) — both go."""
+    r = _client.post(
+        f"{STACK}/threads/search",
+        json={"metadata": {"graph": "pipeline"}, "limit": 1000},
+    )
+    assert r.status_code < 300, f"thread search failed: {r.status_code} {r.text}"
+    for t in r.json():
+        tid = t["thread_id"]
+        r = _client.delete(f"{STACK}/threads/{tid}")
+        if r.status_code >= 400:
+            # A live run may block the delete — cancel its runs, then retry.
+            rr = _client.get(f"{STACK}/threads/{tid}/runs")
+            for run in (rr.json() if rr.status_code < 300 else []):
+                _client.post(f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel")
+            time.sleep(1)
+            r = _client.delete(f"{STACK}/threads/{tid}")
+        assert r.status_code < 300, f"thread delete failed: {r.status_code} {r.text}"
+    # The swept world's derived mirror items (the listing's read source).
+    r = _client.post(
+        f"{STACK}/store/items/search",
+        json={"namespace_prefix": THREADS_NS, "limit": 500},
+    )
+    assert r.status_code < 300, r.text
+    for item in r.json().get("items", []):
+        _client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": item["namespace"], "key": item["key"]},
+        )
+
+
 async def _call_tools(url: str, calls: list[tuple[str | None, str, dict]]):
     """Speak the real MCP protocol to the served app: one session, each call
     carrying its session id in the request ``_meta`` (exactly what OpenCode

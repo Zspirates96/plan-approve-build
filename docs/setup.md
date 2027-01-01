@@ -705,7 +705,13 @@ One-time ops **per server machine**:
 - **Reachability**: to reach the dashboard — and so the session deep links —
   from other machines, the OpenCode server must listen beyond loopback
   (`opencode serve --hostname 0.0.0.0`) with its port allowed through the
-  firewall.
+  firewall. The session links additionally need the OpenCode server
+  REACHABLE FROM THE DASHBOARD: a plain click signs the web UI in through
+  OpenCode's pairing API (`POST /api/pair` -> `GET /auth/connect/<code>`,
+  proxied same-origin by the dashboard — the exchanged session token rides
+  the link, the server password never does). A server without the pairing API
+  (or a stale password) falls back to the plain deep link + sign-in panel —
+  the session row's Copy-password button covers that path.
 - **Pipeline MCP URL + token**: what remains manual for the reporting bus (§2)
   — `PAB_MCP_URL` in the backend `.env` (§9), and the stack's
   `MCP_AUTH_TOKEN` (already required — the MCP service won't boot without it;
