@@ -639,3 +639,107 @@ def test_restart_sync_rebuilds_the_table_over_real_http(stack, _client, cleanup)
     assert ext_holder["model"] == MODEL_A
     # The orphan's holder was PRUNED (its session is not active).
     assert _get_holder(_client, "tid-orphan", "plan") is None
+
+
+def test_dict_model_pin_is_attributed_over_real_http(stack, _client, cleanup):
+    """An explicit ``{providerID, id}`` dict pin (a documented ``work.model``
+    form) is attributed to the load table EXACTLY like a string pin over the
+    real stack: the session is created with the pin, the registry entry
+    carries the NORMALISED ``provider/id`` ref (the MCP server's release
+    gate reads it), and the run's holder is released on the wait-loop exit —
+    so a dict-pinned stage's workload counts toward the model BETWEEN syncs
+    (the old in-use probe attributed dict pins too; only a server-default
+    run stays unattributed)."""
+    threads, items = cleanup
+    _seed_models(_client)
+    items.append((META_NS, "models"))
+    config_name = "it-auto-model-dict-pin"
+    config = stack.put_config(
+        config_name,
+        [
+            {
+                "id": "plan",
+                "kind": "plan",
+                "work": {"model": {"providerID": "acme", "id": "auto-a"}},
+            },
+            {"id": "gate1", "kind": "gate"},
+        ],
+    )
+    tid = stack.create_thread()
+    threads.append(tid)
+
+    stack.start(tid, "Dict pins are attributed", config_name=config_name, config=config)
+    assert stack.interrupt_kind(tid) == "gate1"
+    values = stack.values(tid)
+    plan_session = values["sessions"]["plan"]
+    # The session was created with the dict pin verbatim ...
+    state = stack.mock_state()
+    assert state["sessions"][plan_session]["model"] == {
+        "providerID": "acme",
+        "id": "auto-a",
+    }
+    # ... and the registry entry carries the NORMALISED ref (the fix: dict
+    # pins used to stamp None — the MCP release was a no-op and the run's
+    # workload was invisible to auto resolution between syncs).
+    r = _client.get(
+        f"{STACK}/store/items",
+        params={"namespace": ".".join(REGISTRY_NS), "key": plan_session},
+    )
+    assert r.status_code == 200, r.text
+    entry = (r.json() or {}).get("value") or {}
+    assert entry.get("model") == MODEL_A
+    # The run's holder was acquired before the prompt and released on the
+    # wait-loop exit — the acquire/release round trip ran through the real
+    # store with the normalised ref.
+    assert _get_holder(_client, tid, "plan") is None
+
+
+def test_escalation_restart_re_syncs_the_load_table(stack, _client, cleanup):
+    """The escalation ``restart`` re-anchors the holder table (the review
+    finding's fix): the issue-creation guard syncs when BOTH ``sessions``
+    and ``stage_models`` are EMPTY — restart now wipes both, so the
+    restarted pipeline's FIRST agent run RE-SYNCS. Drift accumulated
+    mid-issue (a foreign session started on the top-priority model AFTER
+    issue creation — invisible between syncs) becomes visible at the
+    restart: the restarted plan lands on the idle second model, in a NEW
+    session."""
+    threads, items = cleanup
+    _seed_models(_client)
+    items.append((META_NS, "models"))
+    config_name = "it-auto-model-restart-resync"
+    config = stack.put_config(config_name, _auto_config(config_name)["stages"])
+    tid = stack.create_thread()
+    threads.append(tid)
+
+    stack.start(tid, "Restart re-syncs the load table", config_name=config_name, config=config)
+    assert stack.interrupt_kind(tid) == "gate1"
+    first = stack.values(tid)["sessions"]["plan"]
+    # Round 1: no load at issue creation -> the top-priority model.
+    assert stack.mock_state()["sessions"][first]["model"]["id"] == "auto-a"
+
+    # Escalate from the gate -> the escalation decision point.
+    stack.resume(tid, {"action": "escalate", "note": None})
+    assert stack.interrupt_kind(tid) == "escalation"
+
+    # Drift accumulates mid-issue: a foreign session runs on the
+    # top-priority model. Between syncs the table would NOT see it — until
+    # a restart re-syncs.
+    _mock_active(
+        _client, {"ses_foreign_restart": {"providerID": "acme", "id": "auto-a"}}
+    )
+
+    # The restart decision: sessions AND stage_models wiped -> the guard
+    # fires again -> the restarted pipeline's first run RE-SYNCS.
+    stack.resume(tid, {"action": "restart"})
+    assert stack.interrupt_kind(tid) == "gate1"
+
+    values = stack.values(tid)
+    second = values["sessions"]["plan"]
+    state = stack.mock_state()
+    # The re-sync saw the foreign load on model-a -> the restarted plan
+    # landed on the idle second model, in a NEW session (sessions wiped).
+    assert second != first
+    assert state["sessions"][second]["model"] == {
+        "providerID": "acme",
+        "id": "auto-b",
+    }
