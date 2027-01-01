@@ -16,10 +16,12 @@ existing one", verified against the published OpenAPI; ``GET /api/mcp`` is the
 verification probe).
 
 **The injected set is fixed** (no env knob): ``pipeline`` (the reporting bus,
-remote) + ``codegraph`` (code intelligence, local). Replace semantics — the
-PUT runs on EVERY call, so drift, reinstalls, restarts, and token rotation
-self-heal at the next node with zero operator action (~2 PUTs per agent node,
-milliseconds against stages that wait up to 2h).
+remote) + ``codegraph`` (code intelligence, local) + ``playwright`` (browser
+automation, remote — the stack-local Playwright MCP service the PAB backend
+runs, issue playwright-mcp-3). Replace semantics — the PUT runs on EVERY call,
+so drift, reinstalls, restarts, and token rotation self-heal at the next node
+with zero operator action (~3 PUTs per agent node, milliseconds against stages
+that wait up to 2h).
 
 **The bearer token (verified constraint, opencode v2.6.x)**: the pipeline
 entry's ``Authorization`` header carries the stack's bearer, resolved by the
@@ -110,6 +112,13 @@ injection (provisioning, the pre-creation re-assert, a channel restart).
   repo's own ``opencode.json``, which ships the codegraph entry enabled
   unconditionally. The gate never applies to codegraph (same posture:
   degraded, not broken).
+- ``playwright`` entry failure -> logged only, NEVER fatal (codegraph's
+  posture, NOT pipeline's): the browser service runs on the PAB host, so its
+  URL (``PAB_PLAYWRIGHT_MCP_URL``) is operator-set and validated http(s).
+  Unset -> warn + skip the PUT; invalid or a failed PUT -> warn + proceed;
+  the agents fall back to non-browser probes. The readiness gate never
+  applies to it either. ONLY ``pipeline`` is mandatory — it is the reporting
+  bus every stage's result rides.
 """
 
 from __future__ import annotations
@@ -126,6 +135,7 @@ log = logging.getLogger("plan_approve_build.opencode.mcp_config")
 # a runtime entry gets it re-added at the next issue — that is the feature).
 PIPELINE_SERVER = "pipeline"
 CODEGRAPH_SERVER = "codegraph"
+PLAYWRIGHT_SERVER = "playwright"
 
 _URL_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 
@@ -375,6 +385,21 @@ def codegraph_config() -> dict:
     }
 
 
+def playwright_config(url: str) -> dict:
+    """The ``playwright`` MCP entry (remote) — the stack-local browser
+    automation server (issue playwright-mcp-3). Same remote shape as the
+    pipeline entry, but WITHOUT credentials: the Playwright MCP service is
+    unauthenticated, and the wildcard host allowance (``--allowed-hosts=*``)
+    plus the headless browser are controlled-network conveniences, not a
+    security boundary (docs/setup.md). No bearer, no headers — the URL IS the
+    whole entry."""
+    return {
+        "type": "remote",
+        "url": url,
+        "oauth": False,
+    }
+
+
 def _server_names(listing: Any) -> set[str]:
     """The server names in a ``list_mcp_servers`` payload — tolerant of the
     envelope shapes the API has been seen with: a list of entries (each
@@ -415,18 +440,20 @@ def ensure_mcp_servers(
     *,
     url: str | None = None,
     token: str | None = None,
+    playwright_url: str | None = None,
     location: str,
     ready_timeout: float | None = None,
 ) -> str:
-    """Inject the agent toolchain (``pipeline`` + ``codegraph``) into one
-    OpenCode server's ``location`` runtime MCP set — called at every
-    ``ensure_worktree`` AFTER the issue's worktree is resolved/created (the
-    entry must land in the WORKTREE's location — the directory the agent
-    session runs in — never the server's default), and again immediately
-    before every FRESH agent session is created (the pre-creation re-assert —
-    :func:`plan_approve_build.nodes.agents.run_stage_agent`: the session's
-    catalog resolves at creation, so it must resolve against a
-    verified-CONNECTED entry in THAT location).
+    """Inject the agent toolchain (``pipeline`` + ``codegraph`` +
+    ``playwright``) into one OpenCode server's ``location`` runtime MCP set —
+    called at every ``ensure_worktree`` AFTER the issue's worktree is
+    resolved/created (the entry must land in the WORKTREE's location — the
+    directory the agent session runs in — never the server's default), and
+    again immediately before every FRESH agent session is created (the
+    pre-creation re-assert — :func:`
+    plan_approve_build.nodes.agents.run_stage_agent`: the session's catalog
+    resolves at creation, so it must resolve against a verified-CONNECTED
+    entry in THAT location).
 
     ``location`` (the absolute worktree directory) is REQUIRED: the OpenCode
     runtime MCP registry is LOCATION-scoped, so an injection (or a gate
@@ -448,6 +475,13 @@ def ensure_mcp_servers(
     every issue, so a changed URL or a rotated token converges at the next
     run.
 
+    ``playwright_url`` is ``PAB_PLAYWRIGHT_MCP_URL`` — the address the
+    OpenCode servers use to reach the stack-local Playwright MCP service. It
+    is OPTIONAL and best effort (codegraph's posture, NOT pipeline's): unset
+    → warn + skip the PUT, invalid (not http(s)) → warn + skip, a failed PUT
+    → warn + proceed. The agents fall back to non-browser probes; provisioning
+    NEVER fails on it.
+
     After the pipeline entry lands, the READINESS GATE runs before the
     codegraph PUT (a failing pipeline gate must not waste the codegraph PUT,
     same shape as the absent-entry ladder): :func:`_wait_pipeline_ready`
@@ -464,6 +498,7 @@ def ensure_mcp_servers(
     """
     url = (url or "").strip()
     token = (token or "").strip()
+    playwright_url = (playwright_url or "").strip()
     location = (location or "").strip()
     outcomes: list[str] = []
 
@@ -574,5 +609,48 @@ def ensure_mcp_servers(
             exc,
         )
         outcomes.append(f"{CODEGRAPH_SERVER} failed (non-fatal)")
+
+    # Playwright — best effort (issue playwright-mcp-3): the stack-local
+    # browser automation server. Unlike codegraph (a LOCAL binary the
+    # OpenCode server spawns) this is a REMOTE service on the PAB host, so
+    # its URL is operator-set (PAB_PLAYWRIGHT_MCP_URL). Missing / invalid /
+    # unreachable -> warn and continue (the agents fall back to non-browser
+    # probes) — NEVER fatal, codegraph's posture and NOT pipeline's (only
+    # the reporting bus is mandatory). No readiness gate: like codegraph, the
+    # entry degrades instead of breaking the run.
+    if not playwright_url:
+        log.warning(
+            "playwright MCP injection skipped — PAB_PLAYWRIGHT_MCP_URL is unset "
+            "in the backend environment: the agents degrade to non-browser "
+            "probes. Set it to the Playwright MCP service's HTTP(S) address "
+            "(reachable FROM every OpenCode server that hosts agent sessions, "
+            "e.g. http://127.0.0.1:2028/mcp for a co-located stack)"
+        )
+        outcomes.append(
+            f"{PLAYWRIGHT_SERVER} skipped (PAB_PLAYWRIGHT_MCP_URL unset)"
+        )
+    elif not _URL_SCHEME_RE.match(playwright_url):
+        log.warning(
+            "playwright MCP injection skipped — PAB_PLAYWRIGHT_MCP_URL must be "
+            "an http(s) URL (e.g. http://127.0.0.1:2028/mcp); got: %r — the "
+            "agents degrade to non-browser probes",
+            playwright_url,
+        )
+        outcomes.append(f"{PLAYWRIGHT_SERVER} skipped (invalid URL)")
+    else:
+        try:
+            client.add_mcp_server(
+                PLAYWRIGHT_SERVER, playwright_config(playwright_url), location=location
+            )
+            outcomes.append(PLAYWRIGHT_SERVER)
+        except Exception as exc:  # noqa: BLE001 — never fatal by contract
+            log.warning(
+                "playwright MCP injection failed — proceeding without it (the "
+                "agents degrade to non-browser probes; check that the "
+                "Playwright MCP service is up and PAB_PLAYWRIGHT_MCP_URL is "
+                "reachable FROM the OpenCode server): %s",
+                exc,
+            )
+            outcomes.append(f"{PLAYWRIGHT_SERVER} failed (non-fatal)")
 
     return "; ".join(outcomes)

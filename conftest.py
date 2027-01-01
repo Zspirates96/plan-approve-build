@@ -22,14 +22,18 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _pipeline_mcp_env(monkeypatch):
-    """Default the runtime-injection env pair for every test.
+    """Default the runtime-injection env for every test.
 
     ``ensure_mcp_servers`` fails LOUDLY when ``PAB_MCP_URL`` /
     ``MCP_AUTH_TOKEN`` are unset (the reporting bus cannot be registered
     without both — opencode/mcp_config.py), and every node that provisions a
-    worktree injects through it. Tests that pin the unset behavior remove
-    the variable explicitly (``monkeypatch.delenv``); everything else gets
-    a sane pair so provisioning behaves like a correctly-configured backend.
+    worktree injects through it. ``PAB_PLAYWRIGHT_MCP_URL`` is the browser
+    server's address: OPTIONAL and best effort (unset only warns — the agents
+    degrade to non-browser probes), but defaulted here so provisioning behaves
+    like a correctly-configured backend (all three toolchain entries inject).
+    Tests that pin the unset behavior remove the variable explicitly
+    (``monkeypatch.delenv``); everything else gets a sane set.
     """
     monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
     monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
+    monkeypatch.setenv("PAB_PLAYWRIGHT_MCP_URL", "http://pab-host:2028/mcp")

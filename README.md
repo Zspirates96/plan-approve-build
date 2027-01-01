@@ -47,7 +47,7 @@ The full narrative — every loop, gate behavior, and failure path — is in the
 
 | I want to… | Go to |
 | --- | --- |
-| **Set up the environment** — Python (uv), OpenCode config, MCP servers (docs, Playwright, pipeline, CodeGraph — the pipeline + CodeGraph registration is automatic, injected per issue at provisioning), agent skills | [docs/setup.md](docs/setup.md) §1–§3 |
+| **Set up the environment** — Python (uv), OpenCode config, MCP servers (docs, Playwright, pipeline, CodeGraph — the pipeline + CodeGraph + Playwright registration is automatic, injected per issue at provisioning; Playwright runs as one stack-local service every session reaches remotely), agent skills | [docs/setup.md](docs/setup.md) §1–§3 |
 | **Run the system** — dev server, queue worker, dashboard, full compose stack | [docs/setup.md](docs/setup.md) §4, §8–§9 |
 | **Run the tests** — unit, live/integration; what each suite needs | [docs/setup.md](docs/setup.md) §5–§6, [docs/architecture.md §12](docs/architecture.md#12-testing-strategy) |
 | **Configure the servers** — dev / testing / production roles, GitHub credentials, per-server one-time ops | [docs/setup.md](docs/setup.md) §7, [docs/architecture.md §8](docs/architecture.md#8-opencode-integration-layer) |

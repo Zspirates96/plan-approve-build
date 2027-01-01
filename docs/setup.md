@@ -96,7 +96,7 @@ for:
 | --- | --- | --- |
 | `aegra-docs` | remote (`https://docs.aegra.dev/mcp`) | Real-time access to the Aegra server docs: deployment, configuration, auth, HITL, threads/state, streaming, cron, observability |
 | `docs-langchain` | remote (`https://docs.langchain.com/mcp`) | Real-time access to the LangGraph docs: graphs, state/reducers, `interrupt()`/`Command`, checkpointers — the graph code itself |
-| `playwright` | local (`npx @playwright/mcp@latest --headless`) | Browser automation: the **test stage's** UI probes on the testing server, and any UI verification. Required on the **testing server's** OpenCode (see §7); without it the test agent falls back to non-browser probes (HTTP/CLI) and reports what it could not verify |
+| `playwright` | remote (the stack's Playwright MCP service) | Browser automation: the **test stage's** UI probes and any UI verification. Runs ONCE on the machine hosting the PAB stack (the `playwright_mcp` compose service, §9) and every managed session reaches it REMOTELY — the backend injects the entry into each issue worktree **automatically at provisioning** (best effort: a missing URL or an unreachable service only warns — the agent falls back to non-browser probes and reports what it could not verify; see §7) |
 | `pipeline` | remote (the stack's MCP server) | The agent→system reporting bus — every agent stage ends by calling its `pipeline_*` tool. Registered per OpenCode server **automatically at provisioning** (see below) |
 | `codegraph` | local (`codegraph serve --mcp`) | Code intelligence over the checkout — symbol search, call paths, blast radius in one call (see §3) |
 
@@ -267,6 +267,71 @@ Failure modes:
 The signal bus's mechanics (registry, signal items, the halt marker, the
 agent-error marker) are in
 [architecture.md §6 — the reporting contract](architecture.md#the-reporting-contract-the-mcp-signal-bus).
+
+#### The `playwright` MCP server (a stack service — registration is automatic, best effort)
+
+Browser automation is the **test stage's** UI probes (and any other UI
+verification) driven through Playwright. Unlike CodeGraph — a **local** binary
+each OpenCode server spawns — Playwright runs as **one long-lived service on
+the machine hosting the PAB stack** (the `playwright_mcp` compose service, §9),
+and every PAB-managed session reaches it **remotely**. The system
+**guarantees the registration the same way it does the pipeline bus**: at every
+issue's provisioning (`ensure_worktree`) the backend injects a remote
+`playwright` entry into the issue worktree's runtime MCP set (`PUT
+/api/experimental/mcp/playwright`, replace semantics), SCOPED to the worktree
+location; worktree teardown sweeps it back out. The entry is injected on both
+the dev and the testing role — any agent session may drive a browser.
+
+What the injection carries is minimal — the stack-local service is
+**unauthenticated**, so there is no bearer and no header, just the URL
+(resolved from the backend's `PAB_PLAYWRIGHT_MCP_URL` at injection time):
+
+```jsonc
+{
+  // runtime registry entry — NOT a config file (in-memory, "until restart").
+  "playwright": {
+    "type": "remote",
+    "url": "http://<pab-host>:2028/mcp",
+    "oauth": false
+  }
+}
+```
+
+The values an operator sets, once per stack (root `.env`, §9):
+
+- **`PAB_PLAYWRIGHT_MCP_URL`** — the address the OpenCode servers use to REACH
+  the service: an **HTTP(S) URL ending in `/mcp`**, reachable FROM every
+  OpenCode server that hosts agent sessions. Co-located stack → the loopback
+  address of the service's host port (`PLAYWRIGHT_MCP_PORT`, default 2028):
+  `http://127.0.0.1:2028/mcp`. Stack apart from an OpenCode server → the PAB
+  host's LAN/Tailscale address — NOT the Compose service name (unless that
+  server shares the Compose network). The URL is resolved on the PAB backend
+  but CONSUMED by the remote OpenCode servers, so a loopback/Compose-internal
+  address that only works on the backend's own machine is the classic
+  misconfiguration.
+- **`PLAYWRIGHT_MCP_PORT`** — the service's HOST port (default 2028), mapped
+  to the container's 8931 listener.
+
+**Failure posture — best effort, never fatal** (CodeGraph's posture, NOT the
+pipeline bus's): `PAB_PLAYWRIGHT_MCP_URL` unset → a warning and the entry is
+skipped; an invalid (non-http(s)) URL or a failed registry PUT → a warning and
+the run proceeds. The agents fall back to non-browser probes (HTTP/CLI) and
+report what they could verify — browser automation degrades, it never blocks an
+issue. ONLY the `pipeline` bus is mandatory (a stage without it cannot report,
+so its absence fails provisioning loudly; the Playwright service has no such
+guarantee).
+
+**Security note.** The service runs headless Chromium with `--allowed-hosts=*`
+(the wildcard host allowance) and NO authentication. Those are
+controlled-network conveniences — the wildcard allowance is DNS-rebinding
+protection, not an access control, and the endpoint serves any client that can
+reach the port. Upstream is explicit that "Playwright MCP is not a security
+boundary" and that a non-loopback bind "has no authentication — restrict
+access to the port with your network configuration". So restrict exposure
+with a firewall or network policy (keep the host port off untrusted networks)
+rather than relying on the MCP server's own guards — see the upstream
+[security model](https://github.com/microsoft/playwright-mcp/blob/main/SECURITY_MODEL.md)
+before exposing it beyond a trusted network.
 
 #### Agent skills
 
@@ -656,13 +721,17 @@ One-time ops **per server machine**:
   machines hosting the servers; stack co-located → loopback
   `PAB_MCP_URL=http://127.0.0.1:2027/mcp`; stack apart → the stack host's
   LAN/Tailscale address.
-- **Playwright MCP on the testing server**: the test agent's browser checks
-  drive the booted app through the Playwright MCP server — configure it in the
-  testing server's OpenCode (`opencode.json` → `mcp.servers`, the same local
-  entry as §2). PAB neither requires nor blocks MCP tools: without it the
-  agent falls back to non-browser probes (HTTP/CLI), so a UI-only change on a
-  server without Playwright reports what it could verify — and a check it
-  cannot run fails the stage rather than passing silently.
+- **Playwright MCP (a stack service)**: the test agent's browser checks (and
+  any other UI verification) drive the booted app through the stack's
+  Playwright MCP server — a single `playwright_mcp` container on the machine
+  hosting PAB (§9) that every managed session reaches REMOTELY. The backend
+  injects the entry automatically at provisioning (§2), so there is nothing to
+  configure on the testing server; the only knob is `PAB_PLAYWRIGHT_MCP_URL`
+  in the backend `.env` (§9) — the address the OpenCode servers use to reach
+  the service. PAB neither requires nor blocks the browser tools: without a
+  reachable service the agent falls back to non-browser probes (HTTP/CLI), so
+  a UI-only change reports what it could verify — and a check it cannot run
+  fails the stage rather than passing silently.
 
 What the pipeline does with the servers at run time (so you know what NOT to
 set up by hand): the first work stage clones a missing repo into
@@ -672,13 +741,13 @@ branch `issue/<slug>-<number>` + worktree on the dev server, and **publishes
 the branch to origin immediately**; the test stage gets its own worktree on
 the testing server (provisioned local-only — the test agent fetches origin and
 checks the issue branch out itself); **every provisioning injects the agent
-toolchain** (the `pipeline` + `codegraph` MCP entries — §2/§3) **and indexes
-the fresh worktree with CodeGraph**; worktrees AND the branch are removed when
-an issue ends (the teardown sweeps the worktree's runtime MCP entries too —
-§2; done keeps the branch; cancel/failed delete it — the merged PR
-is the record). The full lifecycle — repo resolution, branch naming/self-heal,
-worktree cleanup at every exit, the three permission tiers, the security
-posture — is in
+toolchain** (the `pipeline` + `codegraph` + `playwright` MCP entries —
+§2/§3) **and indexes the fresh worktree with CodeGraph**; worktrees AND the
+branch are removed when an issue ends (the teardown sweeps the worktree's
+runtime MCP entries too — §2; done keeps the branch; cancel/failed delete it —
+the merged PR is the record). The full lifecycle — repo resolution, branch
+naming/self-heal, worktree cleanup at every exit, the three permission tiers,
+the security posture — is in
 [architecture.md §7](architecture.md#7-git--workspace-lifecycle); the client
 and session models in
 [§8](architecture.md#8-opencode-integration-layer) and
@@ -775,6 +844,7 @@ Services:
 | `dashboard` | `dashboard/Dockerfile` (Next.js standalone) | 3000 (`DASHBOARD_PORT`) | The web UI (§8); `AEGRA_URL=http://plan_approve_build:2026` |
 | `queue_worker` | repo `Dockerfile` | — | The FIFO dispatcher: `python -m plan_approve_build.queue_worker` (§4) |
 | `pipeline_mcp` | repo `Dockerfile` | 2027 (`MCP_PORT`) | The agent→system signal bus: `python -m plan_approve_build.mcp_server`; `MCP_AUTH_TOKEN` (must match `PAB_MCP_TOKEN` on the OpenCode servers — §2), `REDIS_URL=redis://redis:6379/0`, `/health` unauthenticated for the healthcheck |
+| `playwright_mcp` | `mcr.microsoft.com/playwright/mcp` | 2028 (`PLAYWRIGHT_MCP_PORT`) → container 8931 | The stack-local browser-automation MCP service every managed session reaches remotely (§2): headless Chromium, `--allowed-hosts=*`, `--isolated` (the image's entrypoint already supplies `--headless --browser chromium --no-sandbox`). Unauthenticated — a controlled-network convenience, not a security boundary |
 
 `docker-compose.yml` + `Dockerfile` are tool-managed (Aegra CLI);
 `docker-compose.override.yml` is hand-written and NOT merged by `aegra up`.
@@ -797,6 +867,8 @@ Environment variables (the full reference is
 | `MCP_AUTH_TOKEN` | MCP server, server (backend) | the shared bearer token — the MCP service requires it (default `change-me`; SET IT); the runtime injection resolves the pipeline entry's bearer from it too; must match `PAB_MCP_TOKEN` on the OpenCode servers for the MANUAL registration path (§2) |
 | `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
 | `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP registry at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path). Unset → provisioning FAILS LOUDLY at the node (agents cannot report without it); the entry's bearer comes from `MCP_AUTH_TOKEN` in the same `.env` |
+| `PAB_PLAYWRIGHT_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the stack-local Playwright MCP service — injected as a remote `playwright` entry into every agent server's worktree registry at provisioning (best effort). An HTTP(S) URL ending in `/mcp`, reachable FROM every OpenCode server hosting agent sessions. Co-located stack → `http://127.0.0.1:2028/mcp` (`PLAYWRIGHT_MCP_PORT` + the `/mcp` path); stack apart → the PAB host's LAN/Tailscale address. Unset / invalid / unreachable → a WARNING and the entry is skipped (agents degrade to non-browser probes) — NEVER fatal |
+| `PLAYWRIGHT_MCP_PORT` | compose | the Playwright MCP service's HOST port (default 2028), mapped to the container's 8931 listener |
 | `LANGGRAPH_URL` | CLI / tests | server URL for integration tests (default `http://localhost:2026`) |
 | `PAB_OPENCODE_URL` | tests | an OpenCode server the store's `pipeline/servers` must point at (pipeline-dependent integration tests) |
 
@@ -830,6 +902,7 @@ uv run aegra version         # aegra-cli + aegra-api versions
 opencode mcp list            # aegra-docs + docs-langchain + pipeline connected
 npx skills list              # aegra + langchain-build-agent, project scope
 codegraph status             # index healthy in THIS worktree (§3)
+docker compose ps playwright_mcp   # the stack's browser MCP service is up (§9)
 uv run pytest                # unit suite green (live suites skip without the gate)
 ```
 
@@ -844,7 +917,9 @@ uv run pytest                # unit suite green (live suites skip without the ga
   the `aegra` or `langchain-build-agent` skill should be offered automatically;
   ask it a code question — the `codegraph` tools should answer from the index.
 - Start an issue: the backend injected the toolchain at provisioning — the
-  agent's session sees the `pipeline_*` reporting tools + the codegraph tools
-  on the role's server (§2), and `codegraph status` is healthy in the
-  provisioned worktree (§3). A missing reporting bus fails the stage loudly
-  at provisioning with actionable guidance — never a silent timeout.
+  agent's session sees the `pipeline_*` reporting tools + the codegraph tools +
+  the `playwright_*` browser tools on the role's server (§2), and `codegraph
+  status` is healthy in the provisioned worktree (§3). A missing reporting bus
+  fails the stage loudly at provisioning with actionable guidance — never a
+  silent timeout; a missing/unreachable Playwright service only warns (the
+  agents degrade to non-browser probes), it never fails the issue.

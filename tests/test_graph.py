@@ -44,10 +44,12 @@ from plan_approve_build.opencode.mcp_config import (
     MCP_GATE_WINDOW_SECS,
     MCP_READY_POLL_SECS,
     PIPELINE_SERVER,
+    PLAYWRIGHT_SERVER,
     McpBusUnavailable,
     codegraph_config,
     ensure_mcp_servers,
     pipeline_config,
+    playwright_config,
 )
 from plan_approve_build.opencode import mcp_config as mcp_config_module
 from plan_approve_build.pipeline_schema import PipelineConfig
@@ -5241,14 +5243,15 @@ def _init_commands(mock) -> list[dict]:
 
 
 def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
-    """Every provisioning call PUTs the pipeline + codegraph MCP entries on
-    THE ROLE's server (the request log's host proves which) with the
+    """Every provisioning call PUTs the pipeline + codegraph + playwright MCP
+    entries on THE ROLE's server (the request log's host proves which) with the
     repo-mirrored shapes — the pipeline entry carries PAB_MCP_URL + the
     bearer resolved from the backend's OWN MCP_AUTH_TOKEN env (the runtime
     registry cannot interpolate host-side placeholders, mcp_config.py), the
-    codegraph entry keeps ``codemode: false`` — and the fresh worktree gets
-    its CodeGraph init (cwd = the worktree) before any agent session
-    starts."""
+    codegraph entry keeps ``codemode: false``, the playwright entry is the
+    REMOTE stack-local browser service (PAB_PLAYWRIGHT_MCP_URL, no
+    credentials) — and the fresh worktree gets its CodeGraph init (cwd = the
+    worktree) before any agent session starts."""
     monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
     monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
@@ -5262,9 +5265,10 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
     )
     assert updates["branch"] == "issue/add-rate-limiting-31"
     assert updates["worktree"] == "/wt/0"
-    # The injection landed on the DEV server, both entries.
+    # The injection landed on the DEV server, all three entries.
     assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
     assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
+    assert "PUT mock-dev/api/experimental/mcp/playwright" in mock.requests
     bodies = {p["name"]: p["config"] for p in mock.mcp_puts}
     assert bodies["pipeline"]["url"] == "http://pab-host:2027/mcp"
     assert bodies["pipeline"]["oauth"] is False
@@ -5274,6 +5278,13 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
     )
     assert "{env:" not in json.dumps(bodies["pipeline"])
     assert bodies["codegraph"]["codemode"] is False
+    # The playwright entry is the REMOTE stack-local browser service, resolved
+    # from PAB_PLAYWRIGHT_MCP_URL (defaulted by the autouse fixture) — no
+    # credentials, the URL verbatim.
+    assert bodies["playwright"]["type"] == "remote"
+    assert bodies["playwright"]["url"] == "http://pab-host:2028/mcp"
+    assert bodies["playwright"]["oauth"] is False
+    assert "headers" not in bodies["playwright"]
     # The injection is SCOPED to the worktree's location (the runtime MCP
     # registry is location-scoped — an unscoped PUT lands in the server's
     # DEFAULT location, invisible to every session that resolves there).
@@ -5286,8 +5297,8 @@ def test_ensure_worktree_injects_the_toolchain_on_the_dev_server(monkeypatch):
 
 def test_ensure_worktree_injects_on_the_test_server(monkeypatch):
     """The test role gets its OWN server's injection (the mock-test host):
-    BOTH entries land there (pipeline + codegraph), and the worktree still
-    gets indexed."""
+    ALL THREE entries land there (pipeline + codegraph + playwright), and the
+    worktree still gets indexed."""
     monkeypatch.setenv("PAB_MCP_URL", "http://pab-host:2027/mcp")
     monkeypatch.setenv("MCP_AUTH_TOKEN", "test-stack-token")
     services, mock, gh = mock_services()
@@ -5300,12 +5311,17 @@ def test_ensure_worktree_injects_on_the_test_server(monkeypatch):
         issue=ISSUE,
     )
     assert updates["test_worktree"]
-    assert [p["name"] for p in mock.mcp_puts] == ["pipeline", "codegraph"]
+    assert [p["name"] for p in mock.mcp_puts] == [
+        "pipeline",
+        "codegraph",
+        "playwright",
+    ]
     # Scoped to the TEST worktree's location (not the dev one, not the
     # server's default) — each role's injection targets its own worktree.
     assert {p["location"] for p in mock.mcp_puts} == {updates["test_worktree"]}
     assert "PUT mock-test/api/experimental/mcp/pipeline" in mock.requests
     assert "PUT mock-test/api/experimental/mcp/codegraph" in mock.requests
+    assert "PUT mock-test/api/experimental/mcp/playwright" in mock.requests
     inits = _init_commands(mock)
     assert len(inits) == 1
     assert inits[0]["cwd"] == updates["test_worktree"]
@@ -5351,6 +5367,7 @@ def test_early_return_path_re_asserts_the_toolchain_but_never_inits(monkeypatch)
     assert updates == {}
     assert "PUT mock-dev/api/experimental/mcp/pipeline" in mock.requests
     assert "PUT mock-dev/api/experimental/mcp/codegraph" in mock.requests
+    assert "PUT mock-dev/api/experimental/mcp/playwright" in mock.requests
     assert _init_commands(mock) == []
 
 
@@ -5465,6 +5482,12 @@ def test_ensure_worktree_without_services_raises_even_when_set_up():
 
 _URL = "http://pab-host:2027/mcp"
 _TOKEN = "stack-bearer-token"
+# The Playwright MCP service's address (PAB_PLAYWRIGHT_MCP_URL) — the
+# stack-local browser server every session connects to REMOTELY. Optional +
+# best effort: unset / invalid / a failed PUT only warn (the agents degrade
+# to non-browser probes). Tests pass it to _ensure like production passes
+# PAB_PLAYWRIGHT_MCP_URL.
+_PW_URL = "http://pab-host:2028/mcp"
 # The location (worktree directory) the agent session runs in — every MCP
 # operation is scoped to it (the runtime registry is location-scoped, so an
 # unscoped one lands where no session resolves it). Tests pass it to
@@ -5474,9 +5497,14 @@ _WORKTREE = "C:\\repos\\work\\issue-demo"
 
 
 def _ensure(client: Any, **kwargs: Any) -> str:
-    """ensure_mcp_servers with the happy pair + location pre-filled (tests
+    """ensure_mcp_servers with the happy triple + location pre-filled (tests
     override)."""
-    opts: dict[str, Any] = {"url": _URL, "token": _TOKEN, "location": _WORKTREE}
+    opts: dict[str, Any] = {
+        "url": _URL,
+        "token": _TOKEN,
+        "playwright_url": _PW_URL,
+        "location": _WORKTREE,
+    }
     opts.update(kwargs)
     return ensure_mcp_servers(client, **opts)
 
@@ -5528,6 +5556,29 @@ def test_codegraph_entry_shape():
         "disabled": False,
         "codemode": False,
     }
+
+
+def test_playwright_entry_shape():
+    """The injected playwright entry: the SAME remote shape as the pipeline
+    entry but WITHOUT credentials — the stack-local browser service is
+    unauthenticated (the wildcard host allowance is a controlled-network
+    convenience, not a security boundary). The URL is the caller-supplied
+    address verbatim: no bearer, no headers, no placeholder."""
+    entry = playwright_config(_PW_URL)
+    assert entry == {
+        "type": "remote",
+        "url": _PW_URL,
+        "oauth": False,
+    }
+    # No credential surface at all: the service carries no auth.
+    blob = json.dumps(entry)
+    assert "headers" not in blob
+    assert "Bearer" not in blob
+    assert "{env:" not in blob
+    assert "${" not in blob
+    # The URL is embedded verbatim (a second URL rides through faithfully).
+    other = playwright_config("http://127.0.0.1:2028/mcp")
+    assert other["url"] == "http://127.0.0.1:2028/mcp"
 
 
 class _FakeClient:
@@ -5591,28 +5642,37 @@ class _FakeClient:
         return [{"name": n, "status": {"status": "connected"}} for n, _ in self.puts]
 
 
-def test_happy_path_is_two_puts_and_one_gate_read():
-    """The happy shape: exactly two PUTs and ONE registry read — the
-    readiness gate (registered is not available) ends at once when the entry
-    already reports ``connected``. Every op is SCOPED to the worktree
-    location (the runtime registry is location-scoped — an op against the
-    server's default location lands where no session resolves it)."""
+def test_happy_path_is_three_puts_and_one_gate_read():
+    """The happy shape: exactly three PUTs (pipeline + codegraph + playwright)
+    and ONE registry read — the readiness gate (registered is not available)
+    ends at once when the pipeline entry already reports ``connected``. Every
+    op is SCOPED to the worktree location (the runtime registry is
+    location-scoped — an op against the server's default location lands where
+    no session resolves it)."""
     client = _FakeClient()
     outcome = _ensure(client)
-    assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+    assert [name for name, _ in client.puts] == [
+        PIPELINE_SERVER,
+        CODEGRAPH_SERVER,
+        PLAYWRIGHT_SERVER,
+    ]
     assert client.list_calls == 1  # the gate's single, immediately-usable read
     assert "connected" in outcome
     bodies = dict(client.puts)
     assert bodies[PIPELINE_SERVER] == pipeline_config(_URL, _TOKEN)
     assert bodies[PIPELINE_SERVER]["headers"]["Authorization"] == f"Bearer {_TOKEN}"
     assert bodies[CODEGRAPH_SERVER] == codegraph_config()
-    assert PIPELINE_SERVER in outcome and CODEGRAPH_SERVER in outcome
-    # The location scoping: BOTH PUTs and the gate's read targeted the
+    assert bodies[PLAYWRIGHT_SERVER] == playwright_config(_PW_URL)
+    assert PIPELINE_SERVER in outcome
+    assert CODEGRAPH_SERVER in outcome
+    assert PLAYWRIGHT_SERVER in outcome
+    # The location scoping: ALL THREE PUTs and the gate's read targeted the
     # worktree directory — never the server's default (the
     # pipeline-blind-session bug).
     assert client.put_locations == [
         (PIPELINE_SERVER, _WORKTREE),
         (CODEGRAPH_SERVER, _WORKTREE),
+        (PLAYWRIGHT_SERVER, _WORKTREE),
     ]
     assert client.list_locations == [_WORKTREE]
 
@@ -5696,7 +5756,8 @@ def test_put_fails_pipeline_absent_raises_loudly_before_codegraph():
 
 def test_put_fails_pipeline_present_proceeds():
     """PUT failed but the entry is registered AND connected (drift/reinstall
-    left it): log + proceed through the gate — the tools are there."""
+    left it): log + proceed through the gate — the tools are there. The
+    remaining toolchain (codegraph + playwright) still injects."""
     client = _FakeClient(
         fail={PIPELINE_SERVER},
         listing=[{"name": PIPELINE_SERVER, "status": {"status": "connected"}}],
@@ -5704,7 +5765,11 @@ def test_put_fails_pipeline_present_proceeds():
     outcome = _ensure(client, ready_timeout=0.05)
     assert "pre-existing" in outcome
     assert "connected" in outcome
-    assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+    assert [name for name, _ in client.puts] == [
+        PIPELINE_SERVER,
+        CODEGRAPH_SERVER,
+        PLAYWRIGHT_SERVER,
+    ]
 
 
 def test_listing_shape_mapping_counts_as_present():
@@ -5871,12 +5936,84 @@ def test_recheck_failure_is_loud_too():
 def test_codegraph_failure_is_never_fatal():
     """A host without the codegraph binary (or any mcp-add hiccup) degrades:
     the outcome says so, provisioning proceeds — the agents fall back to
-    grep (the OpenCode spawn failure shows as a ``failed`` status there)."""
+    grep (the OpenCode spawn failure shows as a ``failed`` status there). The
+    playwright entry is INDEPENDENT: it still injects after the codegraph
+    failure."""
     client = _FakeClient(fail={CODEGRAPH_SERVER})
     outcome = _ensure(client)
     assert CODEGRAPH_SERVER in outcome and "failed" in outcome
     assert PIPELINE_SERVER in outcome
+    assert PLAYWRIGHT_SERVER in outcome
+    assert [name for name, _ in client.puts] == [
+        PIPELINE_SERVER,
+        CODEGRAPH_SERVER,
+        PLAYWRIGHT_SERVER,
+    ]
+
+
+def test_playwright_url_unset_warns_and_proceeds(caplog):
+    """``PAB_PLAYWRIGHT_MCP_URL`` unset -> the playwright PUT is SKIPPED with a
+    warning; provisioning proceeds (pipeline + codegraph still inject). Unlike
+    the pipeline pair — which fails LOUDLY — the browser entry is best effort:
+    the agents degrade to non-browser probes."""
+    client = _FakeClient()
+    with caplog.at_level(logging.WARNING, logger="plan_approve_build.opencode.mcp_config"):
+        outcome = _ensure(client, playwright_url=None)
     assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+    assert PLAYWRIGHT_SERVER not in [name for name, _ in client.puts]
+    assert "playwright skipped" in outcome
+    assert "PAB_PLAYWRIGHT_MCP_URL" in outcome
+    warnings = [r.getMessage() for r in caplog.records if "playwright" in r.getMessage()]
+    assert warnings and "PAB_PLAYWRIGHT_MCP_URL" in warnings[0]
+
+
+def test_playwright_invalid_url_warns_and_proceeds(caplog):
+    """A non-http(s) ``PAB_PLAYWRIGHT_MCP_URL`` -> the PUT is SKIPPED with a
+    warning; provisioning proceeds. The URL is operator-set env, validated —
+    an unusable value degrades the browser entry, it never fails the node."""
+    client = _FakeClient()
+    with caplog.at_level(logging.WARNING, logger="plan_approve_build.opencode.mcp_config"):
+        outcome = _ensure(client, playwright_url="ftp://pab-host/mcp")
+    assert [name for name, _ in client.puts] == [PIPELINE_SERVER, CODEGRAPH_SERVER]
+    assert "playwright skipped" in outcome
+    assert "invalid" in outcome
+    warnings = [r.getMessage() for r in caplog.records if "playwright" in r.getMessage()]
+    assert warnings and "http" in warnings[0]
+
+
+def test_playwright_put_failure_is_never_fatal():
+    """A failed playwright registry PUT degrades: the outcome says so,
+    provisioning proceeds (the agents fall back to non-browser probes). It is
+    codegraph's posture, NOT pipeline's — the browser service is a convenience,
+    the reporting bus is the only mandatory entry."""
+    client = _FakeClient(fail={PLAYWRIGHT_SERVER})
+    outcome = _ensure(client)
+    assert f"{PLAYWRIGHT_SERVER} failed (non-fatal)" in outcome
+    assert PIPELINE_SERVER in outcome
+    assert CODEGRAPH_SERVER in outcome
+    # The PUT was attempted (pipeline + codegraph + playwright) but the
+    # playwright entry did not land; the run still proceeds.
+    assert [name for name, _ in client.puts] == [
+        PIPELINE_SERVER,
+        CODEGRAPH_SERVER,
+        PLAYWRIGHT_SERVER,
+    ]
+
+
+def test_codegraph_and_playwright_failures_are_independent():
+    """CodeGraph and Playwright degrade INDEPENDENTLY: one failing never masks
+    the other's outcome, and a failure on either never stops the other's PUT.
+    Both failing still proceeds (pipeline connected is all that is required)."""
+    client = _FakeClient(fail={CODEGRAPH_SERVER, PLAYWRIGHT_SERVER})
+    outcome = _ensure(client)
+    assert f"{CODEGRAPH_SERVER} failed" in outcome
+    assert f"{PLAYWRIGHT_SERVER} failed" in outcome
+    assert PIPELINE_SERVER in outcome and "connected" in outcome
+    assert [name for name, _ in client.puts] == [
+        PIPELINE_SERVER,
+        CODEGRAPH_SERVER,
+        PLAYWRIGHT_SERVER,
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -5922,10 +6059,10 @@ def test_channel_monitor_pre_creation_reassert_injects_before_the_session():
         {"sessions": {}}, services, role="dev", stage_id="implement",
         prompt=_IMPL_PROMPT, kind="implement", directory=_WORKTREE, thread_id="tid-preassert",
     )
-    # The injection landed (pipeline + codegraph) and the gate read the
+    # The injection landed (all three entries) and the gate read the
     # registry at least once; the session was created against it.
     names = [p["name"] for p in mock.mcp_puts]
-    assert "pipeline" in names and "codegraph" in names
+    assert "pipeline" in names and "codegraph" in names and "playwright" in names
     assert mock.mcp_reads >= 1
     assert updates["sessions"]["implement"] in mock.sessions
 
@@ -6507,14 +6644,16 @@ def test_done_deletes_dev_and_test_worktrees():
     assert result["worktree"] is None
     assert result["test_worktree"] is None
     # The teardown sweep: each torn-down worktree's runtime MCP entries (the
-    # injection's pipeline + codegraph) were removed AT its location —
-    # hygiene: nothing else removes them, so a torn-down worktree would
-    # otherwise orphan its location-scoped runtime set forever.
+    # injection's pipeline + codegraph + playwright) were removed AT its
+    # location — hygiene: nothing else removes them, so a torn-down worktree
+    # would otherwise orphan its location-scoped runtime set forever.
     removes = {(r["name"], r["location"]) for r in mock.mcp_removes}
     assert (PIPELINE_SERVER, dev_wt) in removes
     assert (CODEGRAPH_SERVER, dev_wt) in removes
+    assert (PLAYWRIGHT_SERVER, dev_wt) in removes
     assert (PIPELINE_SERVER, test_wt) in removes
     assert (CODEGRAPH_SERVER, test_wt) in removes
+    assert (PLAYWRIGHT_SERVER, test_wt) in removes
     # The branch is RETAINED (done never deletes it).
     assert branch not in mock.removed_branches
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
@@ -6539,7 +6678,7 @@ def test_worktree_teardown_sweep_is_best_effort():
     assert outcome == "removed dev"
     assert "/wt/dev" in mock.removed_worktrees
     # The deletes were attempted (the knob drained) but never recorded.
-    assert mock.fail_mcp_removes_remaining == 97  # two attempts, both 500
+    assert mock.fail_mcp_removes_remaining == 96  # three attempts, all 500
     assert mock.mcp_removes == []
 
 
