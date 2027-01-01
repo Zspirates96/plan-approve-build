@@ -1850,7 +1850,7 @@ timeouts raise `OpenCodeTimeout`. Routes used:
 | Area | Routes |
 | --- | --- |
 | sessions | `POST /api/session` (create — idempotent via a client-chosen id), `GET`/`DELETE /api/session/{id}`, `GET /api/session/active` (running sessions — the cheap in-use probe), `POST /api/session/{id}/prompt` (async agent run), `POST /api/experimental/session/{id}/wait` (block until idle), `GET /api/session/{id}/message` (history), `GET /api/session/{id}/message/{messageID}` (one message — the shell stages read their command's result back), `POST /api/session/{id}/interrupt`, `PUT /api/session/{id}/environment` |
-| model availability | `POST /api/experimental/generate/text` (stateless one-shot — the expensive availability probe; used only at resolution time against models the active check showed idle, never by the dashboard's warning re-check) |
+| model availability | `POST /api/experimental/generate/text` (stateless one-shot — the expensive availability probe; used only at resolution time against models the active check showed idle) |
 | shell | `POST /api/shell`, `GET /api/shell/{id}` (status), `GET /api/shell/{id}/output?cursor=` (≈64KB pages; `location[directory]=` scopes the lookup), `DELETE /api/shell/{id}` (kills — also a session shell's) |
 | session shell | `POST /api/session/{id}/shell` — run one command IN a session (the CI verify / deploy stages): executes in the session's working directory, BLOCKS until the command exits (204), and the run shows in the web UI as a session shell message. `run_session_shell_command` GETs the client-chosen message id FIRST — a crash re-run recovers the command's result (running → poll; finished → read back) instead of running it twice; a 404 POSTs fresh |
 | worktrees | `GET`/`POST`/`DELETE /api/worktree` |
