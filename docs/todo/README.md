@@ -4,11 +4,13 @@ Future-work ideas recorded so they are not lost. Each item gets its own file,
 following the repo's [doc convention](../../README.md#doc-conventions): a
 high-level "why" for humans, then a technical sketch grounded in the current
 code for machines. **Nothing here is committed work** — pick an item, turn it
-into an issue, and it goes through the pipeline like any other change.
+into an issue, and it goes through the pipeline like any other change (the one
+exception: the issue-information half of the first item SHIPPED store-only —
+see its status).
 
 | Todo | What it is | Status |
 | --- | --- | --- |
-| [mcp-feature-additions.md](mcp-feature-additions.md) | Extend the pipeline MCP server beyond stage reporting: agents asking questions, submitting multiple plans, attaching CI evidence during implement (so verify can go), and fetching issue-related information | proposed |
+| [mcp-feature-additions.md](mcp-feature-additions.md) | Extend the pipeline MCP server beyond stage reporting: agents asking questions, submitting multiple plans, attaching CI evidence during implement (so verify can go), and fetching issue-related information | partially built (the issue-information tools `list_issues` / `get_issue` / `get_stage_output` shipped store-only; the rest — incl. the GitHub-search half — proposed) |
 | [agents-handle-github-network.md](agents-handle-github-network.md) | Let the agents do the remaining GitHub network operations (merge, close, mergeability) instead of the pipeline holding a token — via a proxy or directly through the CLI | proposed |
 | [test-coverage-everything.md](test-coverage-everything.md) | Tests for dashboard, backend, and agents — "literally everything": the inventory of what exists, the gaps, and the proposed shape | proposed |
 | [performance-improvements.md](performance-improvements.md) | The known performance observations recorded in the codebase (serialized state reads, cold-list fan-out, sweep costs, wait pacing, output pagination) with current mitigations and candidate improvements | proposed |

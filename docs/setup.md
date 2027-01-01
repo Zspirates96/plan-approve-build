@@ -553,7 +553,8 @@ What runs server-free:
   Aegra: FIFO order, slot holding, concurrency, pause, poison pills, the
   zombie-run sweep, the agent-error escalation pass.
 - **`tests/test_mcp_server.py`** — the pipeline MCP server: registry
-  resolution, kind validation, the one-shot guard, the publisher, the bearer
+  resolution, kind validation, the one-shot guard, the read-only info tools
+  (`list_issues` / `get_issue` / `get_stage_output`), the publisher, the bearer
   auth middleware.
 - **`tests/test_auto_model.py`, `tests/test_node_metadata.py`** — model
   resolution and node metadata.
@@ -843,7 +844,7 @@ Services:
 | `redis` | `redis:7-alpine` | 6379 | Aegra's job broker + the event bus's wake-up layer |
 | `dashboard` | `dashboard/Dockerfile` (Next.js standalone) | 3000 (`DASHBOARD_PORT`) | The web UI (§8); `AEGRA_URL=http://plan_approve_build:2026` |
 | `queue_worker` | repo `Dockerfile` | — | The FIFO dispatcher: `python -m plan_approve_build.queue_worker` (§4) |
-| `pipeline_mcp` | repo `Dockerfile` | 2027 (`MCP_PORT`) | The agent→system signal bus: `python -m plan_approve_build.mcp_server`; `MCP_AUTH_TOKEN` (must match `PAB_MCP_TOKEN` on the OpenCode servers — §2), `REDIS_URL=redis://redis:6379/0`, `/health` unauthenticated for the healthcheck |
+| `pipeline_mcp` | repo `Dockerfile` | 2027 (`MCP_PORT`) | The agent→system signal bus AND the read-only issue-information tools (`list_issues` / `get_issue` / `get_stage_output` — any stage reads the pipeline's own issue inventory, dossier and node outputs): `python -m plan_approve_build.mcp_server`; `MCP_AUTH_TOKEN` (must match `PAB_MCP_TOKEN` on the OpenCode servers — §2), `REDIS_URL=redis://redis:6379/0`, `/health` unauthenticated for the healthcheck |
 | `playwright_mcp` | `mcr.microsoft.com/playwright/mcp` | 2028 (`PLAYWRIGHT_MCP_PORT`) → container 8931 | The stack-local browser-automation MCP service every managed session reaches remotely (§2): headless Chromium, `--allowed-hosts=*`, `--isolated` (the image's entrypoint already supplies `--headless --browser chromium --no-sandbox`). Unauthenticated — a controlled-network convenience, not a security boundary |
 
 `docker-compose.yml` + `Dockerfile` are tool-managed (Aegra CLI);

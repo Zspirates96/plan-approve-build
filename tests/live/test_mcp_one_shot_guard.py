@@ -217,8 +217,8 @@ def mcp_url(stack):
 def test_initialize_advertises_the_one_report_rule(mcp_url):
     """The INSTRUCTIONS change reaches the agent: what a connecting client
     reads at initialize carries the one-report rule, the report_error escape
-    hatch and the report_waiting postponement, and the tool surface is the
-    seven bare names."""
+    hatch, the report_waiting postponement and the read-only info tools, and
+    the tool surface is the ten bare names."""
     init, _ = _run(_call_tools(mcp_url, []))
     instructions = init.instructions or ""
     assert "Call your stage's submit tool ONCE" in instructions
@@ -226,6 +226,7 @@ def test_initialize_advertises_the_one_report_rule(mcp_url):
     assert "later submissions are refused" in instructions
     assert "report_error" in instructions
     assert "report_waiting" in instructions
+    assert "list_issues" in instructions  # the read-only info tools
 
     # The tool list rides the same protocol (the unit suite checks schemas
     # in-process; this pins them over the wire).
@@ -253,6 +254,9 @@ def test_initialize_advertises_the_one_report_rule(mcp_url):
         "pr_submit",
         "report_error",
         "report_waiting",
+        "list_issues",
+        "get_issue",
+        "get_stage_output",
     }
 
 

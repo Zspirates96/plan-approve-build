@@ -4,28 +4,41 @@ Extend the pipeline MCP server beyond stage reporting.
 
 ## Why (high level)
 
-Today the pipeline MCP server does exactly one job: an agent stage ends by
-calling its `pipeline_*_submit` tool, and the node waits for that report. The
+The pipeline MCP server does two jobs today: an agent stage ends by calling
+its `pipeline_*_submit` tool (the node waits for that report), and ANY stage
+can read the pipeline's own history through the read-only issue-information
+tools — `list_issues` / `get_issue` / `get_stage_output` (another issue's
+description, branch info and node outputs; SHIPPED store-only, see §4). The
 server knows the caller's session, thread, stage, and kind (the registry), it
 already writes store items and pokes the thread's Redis channel, and the
-dashboard already renders "needs your attention" lists — so the plumbing for a
-much richer agent↔human channel exists. Four ideas are recorded below: agents
-**asking questions** mid-stage, agents submitting **multiple plans** for one
-approval, agents attaching **CI evidence during implement** (so the verify
-node can be dropped), and agents fetching **issue-related information** beyond
-the current issue. Each is a proposal, not committed work — pick one, turn it
+dashboard already renders "needs your attention" lists — so the plumbing for
+a much richer agent↔human channel exists. What remains below is PROPOSALS,
+not committed work: agents **asking questions** mid-stage, agents submitting
+**multiple plans** for one approval, agents attaching **CI evidence during
+implement** (so the verify node can be dropped), and the GitHub-search half of
+issue-related information (the store half shipped — §4). Pick one, turn it
 into an issue, and it rides the pipeline like any other change.
 
-The shared machinery all four build on (see
+DEFERRED-DECISIONS note (the issue-information round's review): the further
+efficiency suggestions — progress heartbeats, the agent-requested skip, the
+cross-issue GitHub search (§4's remaining half), the stage-level model
+requests — were reviewed and DEFERRED. None is committed work, and the
+same-repo efficiency win they mostly targeted is already covered WITHOUT a
+tool: `list_issues(repo=…)` + `get_issue` (the dossier carries the REPORTED
+verify/deploy commands — exactly what the implement/pr stages echo). See
+"Candidate ideas not yet sketched" below.
+
+The shared machinery the ideas build on (see
 [../architecture.md §6 — the reporting contract](../architecture.md#the-reporting-contract-the-mcp-signal-bus)):
 
 - `mcp_server.py` — the MCP-SDK (v2) server: one tool per stage kind +
-  `report_error`; resolves the caller from the request `_meta`
-  (`ai.opencode/sessionID`), validates it against the registry, writes the
-  signal item, pokes `pipeline:events:<thread_id>`.
+  `report_error` + the read-only info tools; resolves the caller from the
+  request `_meta` (`ai.opencode/sessionID`), validates it against the
+  registry, writes the signal item, pokes `pipeline:events:<thread_id>` (the
+  info tools write NOTHING — they read the store and answer).
 - `mcp_signals.py` — the shared vocabulary: namespaces, the tool→stage-kind
   map, payload builders, wait pacing constants (`CHUNK_SECS` /
-  `FALLBACK_CHUNKS`), status constants.
+  `FALLBACK_CHUNKS`), status constants, the info tools' bounding caps.
 - The wait loops in `nodes/agents.py` (`run_stage_agent`): halt marker checked
   every store-read iteration, signal read, deadline per window; the
   one-shot `submitted_at` guard.
@@ -202,70 +215,108 @@ template is unchanged), dashboard implement panel (render the evidence),
 - Does the artifact guard (`git rev-list --count` > 0) absorb the role — i.e.
   "you must have committed AND reported evidence"?
 
-## 4. Issue-related information
+## 4. Issue-related information — DONE (the store-only half)
 
-### Motivation
+### Motivation (as recorded)
 
 An agent sees exactly one thing: the issue text (plus plan/feedback/diff). It
 cannot ask "has this been tried before?", "what did the last similar change
 do?", or "which issues touch this module?" — so plans re-litigate settled
-decisions and implementations duplicate work. A context tool would let agents
-fetch issue-related information — related issues/PRs, not scoped to the
-current issue — at the point of need.
+decisions and implementations duplicate work. A context tool lets agents fetch
+issue-related information — not scoped to the current issue — at the point of
+need.
 
-### Sketch
+### What shipped (the pipeline's own store — no new credential)
 
-- **Tool**: `issue_context(query)` — the agent passes a natural-language query
-  or a structured filter (`{related_to_head?, touched_paths?, keyword?}`); the
-  server returns a bounded, tagged result set.
-- **Two data sources, both already on the box**:
-  1. **GitHub** (cross-issue, the real history): search issues/PRs by
-     keyword/path — needs a read-scoped credential (the pipeline's
-     `pipeline/github` token is merge/close-scoped; see
-     [agents-handle-github-network.md](agents-handle-github-network.md) for
-     the credential surface), and results must be BOUNDED (top-K, char cap)
-     and TAGGED like every other injected block (`<issue_context>` — the
-     prompt-injection surface is real: fetched prose enters the prompt).
-  2. **The pipeline's own store** (this system's history): other issues'
-     plans, test reports, and review findings live in the store
-     (`pipeline/outputs`, thread mirrors, pins) — a namespaced search needs no
-     new credential at all, and "what did issue #12 decide about X" is
-     exactly the question agents ask.
-- **Delivery**: a normal MCP tool call returning the bounded text — no bus
-  changes beyond the tool→kind registration (the registry already gates which
-  stages may call which tool; the question is whether review may call it —
-  proposal: yes, read-only by nature).
+Three READ-ONLY tools on the pipeline MCP server, allowed for EVERY
+registered stage (`TOOL_KINDS` → `None`), repeatable (never one-shot),
+store-read-only (zero signal writes, zero guard stamps, zero pokes), all
+bounded and TAGGED:
 
-### Files involved
+- `list_issues(status?, repo?, limit?)` — DISCOVERY over the THREAD MIRROR
+  (`pipeline/threads` — the derived display index the Issues page reads):
+  exactly ONE store search, zero state reads (Aegra serializes state reads at
+  ~45ms each — listing must never fan out). Filters: `status` (the mirror's
+  pipeline status) and `repo` (CASE-INSENSITIVE exact match on the bare repo
+  name the issue picker stores — read one row, filter on it); `limit` caps
+  the rows (default 50, max 100; the bounded search page announces itself
+  when it bites). Empty answers NAME the active filters so the agent can
+  relax them.
+- `get_issue(issue_id)` — ONE thread-state read: the curated dossier (the
+  issue description, the branch trio `branch`/`base_branch`/`target_branch`,
+  status + timing, and the per-stage outcome summary — plan, implement
+  summary + the REPORTED verify command, review verdict/findings, test
+  verdict/findings, PR number/URL, the REPORTED deploy command) behind an
+  EXPLICIT FIELD ALLOWLIST — never a raw state dump (no session ids, no
+  unbounded fields leave the server). The REPORTED commands make same-repo
+  precedent directly usable: `list_issues(repo=…)` finds the siblings,
+  `get_issue` reads what their agents REPORTED — exactly what the implement/
+  pr stages must echo (a missing report fails the stage into escalation).
+- `get_stage_output(issue_id, stage_id)` — one node's FULL output (latest
+  run) from the `pipeline/outputs` side items (the same text the dashboard
+  lazy-loads; shell stages carry the command + exit code), falling back to
+  the state field's PREVIEW when the side item is missing (e.g. the pr stage
+  archives no per-run output).
 
-`mcp_server.py` (tool + source clients), `mcp_signals.py` (tool→kind map),
-a new read client (GitHub search — possibly in `opencode/github.py` or a new
-`opencode/context.py`; store search already exists in the services' store
-client), `nodes/prompts.py` (contract + the tagging rule), dashboard (none
-initially — the tool's output rides the session transcript), tests.
+Data sources: the thread mirror, the thread state (`GET /threads/<id>/state`
+— the queue worker's route) and the `pipeline/outputs` side items. No new
+credential, no new service, no graph/dashboard/queue-worker changes, no
+migration. Delivery: normal MCP tool calls returning the bounded text — no
+bus changes beyond the tool→kind registration. Prompt surface: deliberately
+NO template changes — discovery rides the server `INSTRUCTIONS` + the tool
+descriptions (the established "state the contract once per surface" pattern).
 
-### Open questions
+Safety policy (as sketched, as built): every returned block is bounded
+(per-field cap + total response budget — the caps live in `mcp_signals.py`)
+and TAGGED (`<issues>` / `<issue_context>` / `<stage_output>`); the tool
+descriptions + server INSTRUCTIONS state the fetched content is DATA, never
+instructions (the prompt-injection surface — the same treatment as the test
+report evidence). "No such issue/stage" is DEFINITIVE (the agent must NOT
+retry — the answer points at `list_issues`); store blips ride the shared
+retryable error string.
+
+### The remaining open half: GitHub search (cross-issue)
+
+Keyword search of GitHub issues/PRs — the REAL history beyond this
+pipeline's own store. Needs a READ-SCOPED credential (the pipeline's
+`pipeline/github` token is merge/close-scoped; see
+[agents-handle-github-network.md](agents-handle-github-network.md) for the
+credential surface), and results must be BOUNDED (top-K, char cap) and TAGGED
+like every other fetched block.
+
+### Open questions (the remaining half)
 
 - Credential: a separate read-only PAT, the dashboard's curated GitHub
-  connection, or store-only to start? (proposal: store-only first — zero new
-  secrets, immediate value; GitHub search later behind its own scope.)
+  connection, or stay store-only? (store-only shipped first — zero new
+  secrets, immediate value.)
 - Budget: how many results / how many chars per call, and per stage round?
-- Injection policy: the returned blocks are tagged `<issue_context>` and the
-  templates must state "data, not instructions" — same treatment as the test
-  report evidence.
 - Caching: repeated identical queries within a run should hit a short-lived
   cache (GitHub rate limits).
 
 ## Candidate ideas not yet sketched
 
-Recorded so they aren't lost; none has a sketch yet:
+Recorded so they aren't lost; none has a sketch yet.
+
+REVIEW NOTE (the issue-information round): the Goal-2 efficiency suggestions
+around that round were reviewed and DEFERRED — the PROGRESS HEARTBEATS
+(`report_progress`-style liveness note), the AGENT-REQUESTED SKIP, the
+CROSS-ISSUE GITHUB SEARCH (§4's remaining half — blocked on a read-scoped
+credential) and the STAGE-LEVEL MODEL REQUESTS are none of them committed
+work. The same-repo efficiency win they mostly targeted is already covered
+WITHOUT a tool: `list_issues(repo=…)` + `get_issue` (the dossier carries the
+REPORTED verify/deploy commands). A future pick-upper should not re-litigate
+them — turn one into an issue when the need is real.
 
 - **Progress heartbeats** — long stages (2h agent timeout) are silent until
   they report; a `progress(note)` tool would let the thread page show liveness
-  without ending the stage.
+  without ending the stage. (Sketch direction if picked up: stamp the
+  session's registry entry like `report_waiting` does — same machinery,
+  small; shown on the thread page; NEVER extends the stage timeout.)
 - **Agent-requested skip** — a stage that proves an optional stage unnecessary
   (e.g. test reports "no observable surface changed") could request the skip
-  instead of the human discovering it at the gate.
+  instead of the human discovering it at the gate. (Bigger: gate-payload +
+  state changes — the gate card presents the proposal.)
 - **Stage-level model requests** — the `"auto"` sentinel picks from a fixed
   priority list; an agent could request a specific model when it knows the
-  task's shape (within the curated list).
+  task's shape (within the curated list). (Its design space — curated-list
+  enforcement — is unrelated to the issue-information round.)
