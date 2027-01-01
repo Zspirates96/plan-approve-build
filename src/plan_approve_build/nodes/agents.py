@@ -108,6 +108,7 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.auto_model import (
     is_auto_model,
     resolve_auto_model,
+    resolved_model_ref,
     resolves_by_load,
     sync_model_load,
 )
@@ -561,8 +562,9 @@ def _register_stage_session(
     happen BEFORE the prompt is sent (the agent can report any time during
     its run). Re-written on every run (retries reuse the session; the fresh
     ``run_id`` refreshes the entry). The entry also carries ``model`` — the
-    concrete model this run resolved to (``None`` for a server-default run,
-    which cannot be attributed to a curated model) — so the MCP server can
+    concrete model this run resolved to, normalised to ``"provider/model-id"``
+    (a ``{providerID, id}`` dict pin normalises the same way; ``None`` ONLY for
+    a server-default run, which cannot be attributed) — so the MCP server can
     release the RIGHT holder when that model reports. Best-effort by contract:
     a store blip degrades to "the agent's tool calls are rejected as
     unregistered" — the stage's timeout escalation surfaces it, never a
@@ -580,7 +582,7 @@ def _register_stage_session(
         "kind": kind,
         "role": role,
         "run_id": run_id,
-        "model": model.strip() if isinstance(model, str) and model.strip() else None,
+        "model": resolved_model_ref(model),
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     try:
@@ -630,21 +632,24 @@ def _acquire_model_load(
     Idempotent by key: retries and crash-recovery re-runs re-acquire the SAME
     holder (never a double count), a resolved-model change between rounds
     overwrites the same holder with the new model (the holder follows the run),
-    and parallel reviewers get distinct ``<stage>:<i>`` keys. Skipped when the
-    resolved model is not a non-empty string — a server-default run cannot be
-    attributed to a curated model (the same documented limitation as the old
-    probe). Best-effort by contract (like :func:`_register_stage_session`): a
-    store blip degrades to "this run is invisible to load accounting", never a
+    and parallel reviewers get distinct ``<stage>:<i>`` keys. Skipped ONLY when
+    the resolved model carries NO explicit pin (a server-default run cannot be
+    attributed); a ``{providerID, id}`` dict pin is normalised to
+    ``"provider/model-id"`` and counted exactly like a string pin (the old
+    in-use probe read each session's pinned model and attributed both).
+    Best-effort by contract (like :func:`_register_stage_session`): a store
+    blip degrades to "this run is invisible to load accounting", never a
     failure."""
     store = getattr(services, "store", None)
     ns = getattr(services, "model_load_ns", None)
     if store is None or ns is None or not thread_id:
         return
-    if not isinstance(model, str) or not model.strip():
+    ref = resolved_model_ref(model)
+    if not ref:
         return
     value: dict[str, Any] = {
         "session": str(session_id),
-        "model": model.strip(),
+        "model": ref,
         "thread_id": str(thread_id),
         "stage_key": stage_key,
         "kind": kind,

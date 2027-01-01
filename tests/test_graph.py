@@ -6426,6 +6426,35 @@ def test_registry_entry_stamps_the_resolved_model():
     assert not [e for e in spy2.events if e[0] == "put"]
 
 
+def test_dict_model_pin_is_attributed_to_the_load_table():
+    """An explicit ``{providerID, id}`` dict pin (a documented ``work.model``
+    form) is normalised to ``"provider/id"`` for the load table EXACTLY like a
+    string pin: the node acquires a holder for the normalised ref AND the
+    registry stamps it — so the run counts toward the model's load between
+    syncs and the MCP release fires. The old in-use probe attributed dict pins
+    too (it read each session's pinned model); only a server-default run stays
+    unattributed (pinned above)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, _gh = _monitor_services()
+    spy = _LoadSpyStore(services.store, services.model_load_ns)
+    services.store = spy
+    _text, _payload, updates = run_stage_agent(
+        {"sessions": {}}, services, role="dev", stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        model={"providerID": "opencode", "id": "m1"},  # a dict pin
+        kind="plan", directory=_WORKTREE, thread_id="tid-dict-pin",
+    )
+    # The holder was ACQUIRED with the normalised ref (not skipped as the old
+    # non-string rule did) ...
+    assert [e[0] for e in spy.events] == ["put", "delete"]  # acquired, then released
+    assert spy.values["tid-dict-pin/plan"]["model"] == "opencode/m1"
+    # ... and the registry stamped the SAME normalised ref (so the MCP server's
+    # release gate sees a non-empty model and deletes the holder on report).
+    entry = services.store.get(services.mcp_registry_ns, updates["sessions"]["plan"])
+    assert entry.value["model"] == "opencode/m1"
+
+
 # --------------------------------------------------------------------------
 # The WAITING attestation (the pipeline MCP's report_waiting tool): an agent
 # waiting on a long-running process stamps its OWN registry entry (the

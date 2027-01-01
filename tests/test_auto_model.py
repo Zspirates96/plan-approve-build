@@ -35,6 +35,7 @@ from plan_approve_build.opencode.auto_model import (
     AUTO_MODEL,
     is_auto_model,
     resolve_auto_model,
+    resolved_model_ref,
     sync_model_load,
 )
 from plan_approve_build.opencode.client import OpenCodeClient
@@ -117,6 +118,24 @@ def test_is_auto_model():
     assert not is_auto_model("opencode/model-a")
     assert not is_auto_model(None)
     assert not is_auto_model({"providerID": "opencode", "id": "model-a"})
+
+
+def test_resolved_model_ref_normalises_every_pin_form():
+    """The load table's attribution key: a ``"provider/model-id"`` string AND a
+    ``{providerID, id}`` dict pin both normalise to the SAME string (the old
+    in-use probe attributed both — reading a dict's provider/id); only a
+    server-default run (``None``) or an unattributable shape stays ``None``."""
+    assert resolved_model_ref("opencode/m1") == "opencode/m1"
+    assert resolved_model_ref("  opencode/m1 ") == "opencode/m1"
+    assert resolved_model_ref({"providerID": "opencode", "id": "m1"}) == "opencode/m1"
+    # The alternate key spellings the client vocabulary accepts.
+    assert resolved_model_ref({"provider": "strata", "model": "qwen4"}) == "strata/qwen4"
+    # Server default / unattributable -> None (never counted, never released).
+    assert resolved_model_ref(None) is None
+    assert resolved_model_ref({"id": "m1"}) is None  # no provider
+    assert resolved_model_ref({"providerID": "opencode"}) is None  # no id
+    assert resolved_model_ref("") is None
+    assert resolved_model_ref("   ") is None
 
 
 # --------------------------------------------------------------------------
@@ -651,3 +670,42 @@ def test_parallel_reviewers_resolve_auto_independently():
             "providerID": "opencode",
             "id": "model-a",
         }
+
+
+def test_escalation_restart_re_syncs_the_model_load_table(monkeypatch):
+    """The escalation ``restart`` re-anchors the holder table: it wipes
+    ``sessions`` AND ``stage_models`` (the issue-creation guard's fresh-start
+    signal), so the restarted pipeline's FIRST agent run syncs the table from
+    OpenCode again — drift accumulated over the issue's lifetime (foreign
+    sessions started/stopped mid-issue, leaked or pruned holders) does not
+    persist into the restarted run. Without the ``stage_models`` wipe the
+    guard stays False (stage_models keeps the pre-restart entries) and the
+    restarted pipeline resolves "auto" from the stale table."""
+    from plan_approve_build.nodes import agents as agents_mod
+
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/model-a", "opencode/model-b"]
+    synced: list[str] = []
+    # Record the sync calls WITHOUT running the real probe: the test pins that
+    # the guard FIRES on the restarted first run, not what the probe returns.
+    monkeypatch.setattr(
+        agents_mod, "sync_model_load", lambda services_, role: synced.append(role)
+    )
+    config = PipelineConfig.model_validate(
+        {
+            "name": "restart-resync",
+            "stages": [
+                {"id": "plan", "kind": "plan", "work": {"model": "auto"}},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "restart-resync"}}
+    g.invoke(_initial(), cfg)  # plan (auto) runs -> the issue-creation sync
+    assert synced == ["dev"]
+    g.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    g.invoke(Command(resume={"action": "restart"}), cfg)
+    # The restart wiped sessions AND stage_models, so the restarted plan
+    # stage's guard FIRED AGAIN — a second sync re-anchors the table.
+    assert synced == ["dev", "dev"]

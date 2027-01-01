@@ -166,11 +166,29 @@ def _in_use_counts(client: Any, ordered: list[str]) -> dict[str, int]:
 
 def _clean_model(model: Any) -> str | None:
     """A value as a clean, non-empty ``"provider/model-id"`` string, else
-    ``None`` (the registry's ``model`` field is either that string or ``None``;
-    a dict model object is not attributable to a curated entry)."""
+    ``None``. The registry / holder ``model`` fields are always that string or
+    ``None`` by the time they are read back — a dict pin is normalised at
+    stamp/acquire time by :func:`resolved_model_ref`, so this string cleaner
+    never has to interpret one (an unrecognised shape still reads as ``None``)."""
     if isinstance(model, str) and model.strip():
         return model.strip()
     return None
+
+
+def resolved_model_ref(model: Any) -> str | None:
+    """The resolved stage model as the load table's attribution key — a clean
+    ``"provider/model-id"`` string — or ``None`` when there is NO explicit
+    model to attribute (a server-default run). Accepts every form ``work.model``
+    allows: a ``"provider/model-id"`` string (already the key), a
+    ``{providerID, id}`` object (:func:`_ref_of` normalises it to the same
+    string — the load table counts by provider/id, and the MCP release gates on
+    a non-empty model), or ``None``. This is what makes an explicit dict pin
+    count toward load EXACTLY like a string pin — the old in-use probe read each
+    session's pinned model (normalising a dict the same way) and attributed
+    both; only the server-default run stays unattributed."""
+    if isinstance(model, dict):
+        return _ref_of(model)
+    return _clean_model(model)
 
 
 def _load_counts(services: Any, role: str) -> dict[str, int]:
