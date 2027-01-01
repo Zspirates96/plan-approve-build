@@ -1342,6 +1342,9 @@ def permissions_for(kind: str, branch: str | None = None) -> list[dict] | None:
     receives the token in a command text, URL, or prompt. ``branch`` is the
     issue's branch (``state.branch``): the push rules name it explicitly, so
     "push to the issue branch only" is enforced at the fence.
+
+    Maintenance: every prompt-intended Git command shape needs a matching allow
+    rule and contract test in the same change; prefer exact forms over wildcards.
     """
     deny_env = [
         {"action": "read", "resource": "*.env", "effect": "deny"},
@@ -1435,6 +1438,26 @@ def permissions_for(kind: str, branch: str | None = None) -> list[dict] | None:
                 {
                     "action": "shell",
                     "resource": f"git push --force-with-lease origin {branch} *",
+                    "effect": "allow",
+                },
+                {
+                    "action": "shell",
+                    "resource": f"git push origin {branch}:{branch}",
+                    "effect": "allow",
+                },
+                {
+                    "action": "shell",
+                    "resource": f"git push -u origin {branch}:{branch}",
+                    "effect": "allow",
+                },
+                {
+                    "action": "shell",
+                    "resource": f"git push --set-upstream origin {branch}:{branch}",
+                    "effect": "allow",
+                },
+                {
+                    "action": "shell",
+                    "resource": f"git push --force-with-lease origin {branch}:{branch}",
                     "effect": "allow",
                 },
             ]

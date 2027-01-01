@@ -2798,6 +2798,26 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     assert "<ci_evidence>" not in text
 
 
+def test_permissions_allow_explicit_issue_branch_refspec():
+    from plan_approve_build.nodes.agents import permissions_for
+
+    branch = "issue/auto-model-warning-11"
+    rules = permissions_for("implement", branch)
+    resources = [(r["resource"], r["effect"]) for r in rules]
+
+    for resource in (
+        f"git push origin {branch}:{branch}",
+        f"git push -u origin {branch}:{branch}",
+        f"git push --set-upstream origin {branch}:{branch}",
+        f"git push --force-with-lease origin {branch}:{branch}",
+    ):
+        assert (resource, "allow") in resources
+
+    assert ("git push *", "deny") in resources
+    assert (f"git push origin {branch}:main", "allow") not in resources
+    assert ("git push origin main:main", "allow") not in resources
+
+
 def test_permissions_three_tiers_fence_the_push_target():
     """The three-tier fence: plan gets inspect/fetch/rebase ONLY (a catch-all
     shell deny precedes the specific allows); review stays read-only (the

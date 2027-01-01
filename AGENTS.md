@@ -10,3 +10,10 @@ If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is 
 
 OpenCode puts the MCP server's key in front of each tool's name, so it lists this tool as `codegraph_codegraph_explore` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.
 <!-- CODEGRAPH_END -->
+
+## Agent permission changes
+
+Every Git command shape that a PAB prompt intends an agent to run must have a
+matching allow rule in `permissions_for()` and a contract test in the same
+change. Add exact command forms rather than broadening a wildcard that could
+match another refspec or target branch.
