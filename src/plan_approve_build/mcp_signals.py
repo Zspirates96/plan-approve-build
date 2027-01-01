@@ -167,7 +167,34 @@ TOOL_KINDS: dict[str, str | None] = {
     "pr_submit": "pr",
     "report_error": None,
     "report_waiting": None,
+    # The read-only issue-information tools (``list_issues`` / ``get_issue`` /
+    # ``get_stage_output``): ANY registered stage may call them — discovering
+    # the pipeline's own history needs no stage authorization. They are NEVER
+    # one-shot (no ``submitted_at`` guard: reads repeat freely), write no
+    # signals / stamps / pokes, and return bounded, TAGGED results (the
+    # fetched prose is another issue's content — a prompt-injection surface —
+    # so it rides the same "data, not instructions" treatment as the prompt's
+    # tagged sections).
+    "list_issues": None,
+    "get_issue": None,
+    "get_stage_output": None,
 }
+
+# Bounding conventions for the read-only issue-information tools. The caps
+# live HERE (the shared vocabulary) so the server's three tools and any
+# future reader cannot drift: the list's row caps, the per-field cap (the
+# ``prompts.SECTION_MAX_CHARS`` precedent — one fetched prose field never
+# dominates a response) and the TOTAL response budget (the per-field caps
+# bound each block; this bounds the whole answer an agent receives).
+LIST_ISSUES_DEFAULT_LIMIT = 50
+LIST_ISSUES_MAX_LIMIT = 100
+# The mirror search's page cap: ONE bounded search per ``list_issues`` call
+# (the mirror is the whole issue inventory — Aegra serializes state reads, so
+# listing NEVER fans out into per-thread state reads). A pipeline larger than
+# the page is told to narrow with the status/repo filters.
+LIST_ISSUES_SEARCH_LIMIT = 200
+INFO_FIELD_MAX_CHARS = 8_000
+INFO_RESPONSE_MAX_CHARS = 40_000
 
 
 def now_iso() -> str:
