@@ -23,12 +23,10 @@ test seeds the counter itself, so module ordering does not matter.
 
 from __future__ import annotations
 
-import asyncio
-
 from langgraph_sdk import get_client
 
 from cli import _create_thread, _next_thread_number
-from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import STACK_URL as STACK, run_async
 
 META_NS = ["pipeline", "meta"]
 SEQ_KEY = "thread_seq"
@@ -63,7 +61,7 @@ def _run(scenario) -> object:
         finally:
             await client.aclose()
 
-    return asyncio.run(_go())
+    return run_async(_go())
 
 
 def test_explicit_numeric_ids_are_accepted_and_duplicates_raise_409(stack):
@@ -127,7 +125,7 @@ def test_allocation_sequence_persists_the_counter(stack):
             _drop(stack, tid)
 
 
-def test_stale_counter_skips_existing_threads(stack):
+def test_cli_stale_counter_skips_existing_threads(stack):
     """The restart/redeploy safety net: the counter says 1 but threads "1"
     and "2" exist (the counter was lost/reset while threads remained) — the
     allocator increments past the occupied numbers and returns 3."""
@@ -207,7 +205,7 @@ def test_cli_start_allocates_numeric_id_and_pauses_at_a_decision_point(stack, ca
         import cli
 
         args = argparse.Namespace(url=STACK, issue="Add a numeric-id smoke check")
-        rc = asyncio.run(cli.cmd_start(args))
+        rc = run_async(cli.cmd_start(args))
         assert rc == 0
         out = capsys.readouterr().out
         assert "thread_id: 1" in out, out

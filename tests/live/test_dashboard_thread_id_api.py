@@ -38,7 +38,13 @@ import os
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
+from tests.live.conftest import (  # noqa: E402
+    STACK_URL as STACK,
+    dashboard_gate,
+    run_async,
+)
+
+pytestmark = pytest.mark.api
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -54,7 +60,7 @@ def api(_client: httpx.Client) -> httpx.Client:
     route except the login surface). FAILS (never skips) when the dashboard
     is not reachable or no password is configured — same gate as the UI
     modules."""
-    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD, browser=False)
     r = _client.post(f"{DASHBOARD_URL}/api/login", json={"password": DASHBOARD_PASSWORD})
     assert r.status_code == 200, f"dashboard login failed: {r.status_code} {r.text[:200]}"
     return _client
@@ -94,7 +100,7 @@ def _allocate_parallel(client: httpx.Client, n: int) -> list[str]:
 
             return await asyncio.gather(*(one() for _ in range(n)))
 
-    return asyncio.run(_go())
+    return run_async(_go())
 
 
 def _read_seq(client: httpx.Client) -> object:
@@ -189,7 +195,7 @@ def test_sequential_allocations_return_1_and_2_and_persist(api: httpx.Client) ->
             _drop_thread(api, tid)
 
 
-def test_stale_counter_skips_existing_threads(api: httpx.Client) -> None:
+def test_dashboard_route_stale_counter_skips_existing_threads(api: httpx.Client) -> None:
     """The persistency safety net: the counter says 1 but threads "1" and
     "2" exist — the allocator increments past the occupied numbers and
     returns "3" (persisting ``{"next": 4}``)."""

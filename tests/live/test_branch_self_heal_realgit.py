@@ -47,7 +47,10 @@ from plan_approve_build.opencode.services import PipelineServices
 
 GIT = shutil.which("git")
 
-pytestmark = pytest.mark.skipif(GIT is None, reason="git binary not available")
+pytestmark = [
+    pytest.mark.local,
+    pytest.mark.skipif(GIT is None, reason="git binary not available"),
+]
 
 # The reported issue, verbatim in shape: the title's slug + a thread id whose
 # first 8 chars are the issue number in the branch name.

@@ -41,6 +41,8 @@ import pytest
 
 from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
 
+pytestmark = pytest.mark.api
+
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
@@ -59,7 +61,7 @@ def api(_client: httpx.Client) -> httpx.Client:
     route except the login surface). FAILS (never skips) when the dashboard
     is not reachable or no password is configured — same gate as the UI
     modules."""
-    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD, browser=False)
     r = _client.post(f"{DASHBOARD_URL}/api/login", json={"password": DASHBOARD_PASSWORD})
     assert r.status_code == 200, f"dashboard login failed: {r.status_code} {r.text[:200]}"
     return _client

@@ -30,7 +30,8 @@ import httpx
 import pytest
 
 from tests.live.conftest import MOCK_URL, STACK_URL as STACK
-from tests.live.conftest import dashboard_gate
+
+pytestmark = pytest.mark.browser
 
 PINS_NS = ["pipeline", "pins"]
 META_NS = ["pipeline", "meta"]
@@ -115,30 +116,15 @@ def _auto_config(name: str) -> dict:
 
 
 @pytest.fixture(scope="module")
-def page():
-    """One logged-in browser page for the module (the banner case). FAILS
-    (never skips) without playwright, a password, or a reachable dashboard
-    — same gate as the other dashboard live modules."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture

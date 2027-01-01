@@ -9,7 +9,7 @@ the OpenCode server itself is faked.
 Run it (from the repo root; ``--stack-url`` wires the signal bus — see the
 docstring's THE SIGNAL BUS section and tests/live/conftest.py)::
 
-    uv run python tests/live/mock_opencode_server.py --port 4100 --stack-url http://127.0.0.1:2097
+    uv run python tests/live/mock_opencode_server.py --port 4100 --stack-url http://127.0.0.1:2097 --redis-url redis://localhost:6381/0
 
 OpenCode API routes are delegated to ``MockOpenCode.handle`` verbatim.
 Three CONTROL endpoints (underscore-prefixed so they never collide with
@@ -86,15 +86,16 @@ the OpenCode API) drive the tests:
 
 THE SIGNAL BUS — agent stages report through pipeline MCP store items, so a
 mock that only answered prompts would strand every stage in its signal wait
-(the ~100-minute fallback cap). ``--stack-url`` (or ``$PAB_LIVE_STACK_URL``)
+(the 2-hour ``DEFAULT_AGENT_TIMEOUT_SECS`` fallback cap). ``--stack-url`` (or ``$PAB_LIVE_STACK_URL``)
 points the server at the Aegra stack carrying the bus: the mock's
 ``on_prompt`` hook then runs the unit suite's :class:`~mock_opencode.SignalBus`
 (the MCP-server simulation) over the store HTTP API, so every mocked agent
 reply becomes its stage's signal where the node polls it. The namespaces are
 RELATIVE — the API user-scopes them exactly like the graph's ``user_scoped``,
 landing the items where the nodes register (``pipeline/mcp/registry``) and
-wait (``pipeline/mcp/signals/<thread_id>``). No Redis poke without a bus
-client — the node degrades to its store-poll floor, as designed.
+wait (``pipeline/mcp/signals/<thread_id>``). ``--redis-url`` adds the
+best-effort Redis poke; without it the node degrades to its store-poll floor,
+as designed.
 """
 
 from __future__ import annotations
@@ -160,16 +161,22 @@ class HttpStore:
         r.raise_for_status()
 
 
-def build_signal_bus(stack_url: str) -> SignalBus:
-    """The MCP-server simulation wired to the live stack's store (see the
-    module docstring): ``mock.on_prompt = build_signal_bus(url).report``."""
+def build_signal_bus(stack_url: str, redis_url: str | None = None) -> SignalBus:
+    """The MCP-server simulation wired to the live stack's store.
+
+    ``redis_url`` is optional and only adds the best-effort wake-up poke.
+    Without it the node falls back to its store-polling cadence, as before.
+    """
+    redis_client = None
+    if redis_url:
+        import redis as redis_lib
+
+        redis_client = redis_lib.Redis.from_url(redis_url)
     services = SimpleNamespace(
         store=HttpStore(stack_url),
         mcp_registry_ns=REGISTRY_NS,
         signals_ns=SIGNALS_NS,
-        # No Redis client -> the bus skips the poke; the node's store-poll
-        # floor (~2s) picks the signal up. The marker IS the truth.
-        redis=None,
+        redis=redis_client,
     )
     return SignalBus(services)
 
@@ -689,10 +696,17 @@ def main() -> None:
         "(default: $PAB_LIVE_STACK_URL). Without it the bus stays OFF and "
         "every agent stage waits for a report that never arrives.",
     )
+    parser.add_argument(
+        "--redis-url",
+        default=os.environ.get("PAB_LIVE_REDIS_URL", ""),
+        help="Optional Redis URL for best-effort signal-bus wake-ups. The "
+        "store marker remains the source of truth; unset uses store polling. "
+        "(default: $PAB_LIVE_REDIS_URL).",
+    )
     args = parser.parse_args()
     mock = MockOpenCode(project_dir=args.project_dir)
     if args.stack_url:
-        bus = build_signal_bus(args.stack_url)
+        bus = build_signal_bus(args.stack_url, args.redis_url or None)
         # Keep the bus reference: the /_mock/bus control scripts the
         # commands the mocked agents report through it.
         mock.signal_bus = bus

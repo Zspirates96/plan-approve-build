@@ -37,17 +37,16 @@ Run with the live gate open (env knobs per conftest/module docstring)::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 
 The HTTP-only tests below need just the stack + mock (no dashboard, no
-playwright); the browser tests SKIP without playwright,
-``PAB_DASHBOARD_PASSWORD``, or a reachable dashboard — the unit suite stays
-server-free and browser-free by design.
+Playwright). When the live gate is open, browser tests FAIL loudly without
+the live extra, ``PAB_DASHBOARD_PASSWORD``, or a reachable dashboard; the
+unit suite stays server-free and browser-free by design.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 
@@ -56,8 +55,9 @@ import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import MOCK_URL as MOCK
-from tests.live.conftest import STACK_URL as STACK
-from tests.live.conftest import dashboard_gate
+from tests.live.conftest import STACK_URL as STACK, run_async
+
+pytestmark = pytest.mark.browser
 
 QUEUE_NS = ["pipeline", "queue"]
 META_NS = ["pipeline", "meta"]
@@ -198,7 +198,7 @@ def _tick() -> None:
         async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
             await QueueWorker(client, "anonymous").tick()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 # --------------------------------------------------------------------------
@@ -308,9 +308,9 @@ def _delete_thread(client: httpx.Client, tid: str) -> None:
 @pytest.fixture(scope="module")
 def seeded_store(_client: httpx.Client):
     """The store fixtures the browser flows need: two pipeline configs, the
-    repo picker options, the store default, and the servers registry pointing
-    every role at the mock OpenCode server (the Start-now test runs the real
-    pipeline). Teardown removes everything it seeded."""
+    repo picker options, and the store default. The server registry is a
+    session-wide live-stack invariant; this module reasserts it for standalone
+    runs and leaves it in place afterward."""
     try:
         _client.post(f"{MOCK}/_mock/reset")
         for role in ("dev", "test", "production"):
@@ -348,35 +348,18 @@ def seeded_store(_client: httpx.Client):
             _client.request("DELETE", f"{STACK}/store/items", json={"namespace": CONFIGS_NS, "key": name})
         for key in ("repos", "default"):
             _client.request("DELETE", f"{STACK}/store/items", json={"namespace": META_NS, "key": key})
-        for role in ("dev", "test", "production"):
-            _client.request("DELETE", f"{STACK}/store/items", json={"namespace": ["pipeline", "servers"], "key": role})
 
 
 @pytest.fixture(scope="module")
-def page(seeded_store):
-    """One logged-in browser page for the module. FAILS (never skips) without
-    playwright, a password, or a reachable dashboard — same gate as
-    test_dashboard_issue_rows."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(seeded_store, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture

@@ -36,10 +36,12 @@ of the pre-fix live tests was reading status at the very location they
 injected, so an injection landing in the server's default location —
 invisible to every session — still "passed".
 
-It lives under ``tests/live`` and is therefore skipped by the unit suite. Set
-``PAB_LIVE=1`` and boot the documented stack when running the complete live
-collection; this module itself needs only the locally installed OpenCode and
-codegraph binaries and creates all of its own ephemeral state.
+It lives under ``tests/live`` and is marked ``local``: ``PAB_LIVE=1`` is the
+only suite gate, so the unit suite skips it and the shared Aegra stack is not
+required. This module needs only the locally installed OpenCode and CodeGraph
+binaries. It reuses one OpenCode process per module, but creates a fresh
+worktree location and pipeline MCP app per test and removes the location's
+runtime entries during teardown.
 
 The Playwright case (``test_runtime_injection_connects_playwright``) is
 ADDITIVE and OPTIONAL: it boots an ephemeral REAL ``@playwright/mcp`` process
@@ -83,6 +85,7 @@ CODEGRAPH = shutil.which("codegraph")
 NPX = shutil.which("npx")
 
 pytestmark = [
+    pytest.mark.local,
     pytest.mark.skipif(OPENCODE is None, reason="opencode binary not available"),
     pytest.mark.skipif(CODEGRAPH is None, reason="codegraph binary not available"),
 ]
@@ -101,6 +104,19 @@ def _wait_until(ready, *, timeout: float, description: str) -> None:
             return
         time.sleep(0.1)
     pytest.fail(f"timed out waiting for {description}", pytrace=False)
+
+
+def _http_probe(url: str) -> int | None:
+    """One readiness poll; connection errors mean "not up YET".
+
+    A listener can still be starting when the first poll lands. Let the
+    caller's deadline own the failure instead of escaping through ``ready()``
+    on the first refused/timed-out connection.
+    """
+    try:
+        return httpx.get(url, timeout=1).status_code
+    except httpx.HTTPError:
+        return None
 
 
 def _stop(proc: subprocess.Popen[str]) -> None:
@@ -241,8 +257,7 @@ def _start_mcp(token: str, port: int | None = None) -> tuple[str, uvicorn.Server
     thread.start()
     url = f"http://127.0.0.1:{port}/mcp"
     _wait_until(
-        lambda: httpx.get(f"{url.rsplit('/', 1)[0]}/health", timeout=1).status_code
-        == 200,
+        lambda: _http_probe(f"{url.rsplit('/', 1)[0]}/health") == 200,
         timeout=20,
         description="pipeline MCP health route",
     )
@@ -255,32 +270,20 @@ def _stop_mcp(server: uvicorn.Server, thread: threading.Thread) -> None:
     thread.join(timeout=10)
 
 
-@pytest.fixture
-def runtime_stack():
-    """Real pipeline MCP app + real OpenCode process, both ephemeral."""
+@pytest.fixture(scope="module")
+def runtime_server():
+    """One real OpenCode process for the module; every test gets a fresh
+    worktree location and pipeline MCP app below."""
     token = secrets.token_urlsafe(24)
     server_password = secrets.token_urlsafe(24)
     opencode_port = _free_port()
-    pipeline_url, mcp_server, mcp_thread = _start_mcp(token)
-    try:
-        replacement_url, replacement_server, replacement_thread = _start_mcp(token)
-    except Exception:
-        mcp_server.should_exit = True
-        mcp_thread.join(timeout=10)
-        raise
 
-    # ``ignore_cleanup_errors`` is a Windows safety net only: the process
-    # teardown in ``finally`` normally releases OpenCode's database before this
-    # block exits. Never allow cleanup to mask the test result.
+    # ``ignore_cleanup_errors`` is a Windows safety net only: process teardown
+    # normally releases OpenCode's database before this context exits.
     with tempfile.TemporaryDirectory(
         prefix="pab-runtime-mcp-", ignore_cleanup_errors=True
     ) as temp_dir:
         root = Path(temp_dir)
-        # The sessions' LOCATION: a directory DIFFERENT from the server's cwd
-        # (root) — every MCP op below is scoped here, exactly as production
-        # scopes to each issue's worktree (the client refuses an unscoped
-        # call; the scoping pin asserts the default stays clean).
-        worktree = tempfile.mkdtemp(prefix="pab-worktree-")
         config_dir = root / "config"
         config_dir.mkdir()
         (config_dir / "opencode.json").write_text("{}", encoding="utf-8")
@@ -318,37 +321,65 @@ def runtime_stack():
         )
         try:
             _wait_until(
-                lambda: httpx.get(
-                    f"http://127.0.0.1:{opencode_port}", timeout=1
-                ).status_code < 500,
+                lambda: (
+                    (status := _http_probe(f"http://127.0.0.1:{opencode_port}"))
+                    is not None
+                    and status < 500
+                ),
                 timeout=30,
                 description="OpenCode HTTP listener",
             )
             yield {
                 "url": f"http://127.0.0.1:{opencode_port}",
                 "password": server_password,
-                "pipeline_url": pipeline_url,
-                "replacement_url": replacement_url,
                 "token": token,
                 "root": root,
-                # The sessions' location (a directory != the server's cwd).
-                "worktree": worktree,
                 "process": proc,
-                # The PRIMARY pipeline MCP app's handles — the incident-shape
-                # test stops and revives it (the fixture's teardown stops the
-                # same handles: idempotent for an already-stopped server).
-                "mcp_server": mcp_server,
-                "mcp_thread": mcp_thread,
             }
         finally:
             _stop(proc)
-            for server, thread in (
-                (mcp_server, mcp_thread),
-                (replacement_server, replacement_thread),
-            ):
-                server.should_exit = True
-                thread.join(timeout=10)
-            shutil.rmtree(worktree, ignore_errors=True)
+
+
+@pytest.fixture
+def runtime_stack(runtime_server):
+    """Fresh MCP buses and worktree location around each test. The costly
+    OpenCode process stays module-scoped; mutable registry state stays isolated
+    by deleting this test's location entries before its worktree is removed."""
+    pipeline_url, mcp_server, mcp_thread = _start_mcp(runtime_server["token"])
+    try:
+        replacement_url, replacement_server, replacement_thread = _start_mcp(
+            runtime_server["token"]
+        )
+    except Exception:
+        _stop_mcp(mcp_server, mcp_thread)
+        raise
+
+    worktree = tempfile.mkdtemp(prefix="pab-worktree-")
+    try:
+        yield {
+            **runtime_server,
+            "pipeline_url": pipeline_url,
+            "replacement_url": replacement_url,
+            # The sessions' location (a directory != the server's cwd).
+            "worktree": worktree,
+            # Function-scoped bus handles: incident tests may stop the primary,
+            # while the next test receives a fresh one.
+            "mcp_server": mcp_server,
+            "mcp_thread": mcp_thread,
+        }
+    finally:
+        _stop_mcp(mcp_server, mcp_thread)
+        _stop_mcp(replacement_server, replacement_thread)
+        client = OpenCodeClient(runtime_server["url"], runtime_server["password"])
+        try:
+            for name in ("pipeline", "codegraph", "playwright"):
+                try:
+                    client.remove_mcp_server(name, location=worktree)
+                except Exception:  # noqa: BLE001 - teardown is best effort
+                    pass
+        finally:
+            client.close()
+        shutil.rmtree(worktree, ignore_errors=True)
 
 
 @pytest.fixture

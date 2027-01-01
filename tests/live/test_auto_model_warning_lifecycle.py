@@ -20,7 +20,7 @@ Boots per :mod:`tests.live.conftest`. Run with the gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live/test_auto_model_warning_lifecycle.py -q
+    uv run --extra live pytest tests/live/test_auto_model_warning_lifecycle.py -q
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ import httpx
 import pytest
 
 from tests.live.conftest import MOCK_URL, STACK_URL as STACK, dashboard_gate
+
+pytestmark = pytest.mark.browser
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -272,30 +274,15 @@ def _basic_auth_opencode_server(password: str) -> Iterator[dict]:
 
 
 @pytest.fixture(scope="module")
-def page():
-    """One logged-in browser page for the module. FAILS (never skips) without
-    Playwright, the dashboard password, or a reachable dashboard."""
-    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-    import playwright.sync_api as pw
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(20_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=20000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture
@@ -315,6 +302,18 @@ def cleanup(_client: httpx.Client):
     _delete(_client, META_NS, "models")
     for namespace, key in items:
         _delete(_client, namespace, key)
+    # The warning seed gives ``dev`` a Basic-auth password for its local
+    # stand-in. Restore the session-wide no-password invariant afterward so
+    # later real pipeline runs do not inherit it.
+    try:
+        _put(
+            _client,
+            SERVERS_NS,
+            "dev",
+            {"url": MOCK_URL, "workspace": "/repo", "password": None},
+        )
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -326,7 +325,7 @@ def test_active_sessions_proxy_uses_basic_auth_and_session_routes_only(_client: 
     """The new same-origin route really sends ``Authorization: Basic
     opencode:<password>``, reads the active listing and each session record,
     and surfaces a wrong password as 401. It never needs a generation route."""
-    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD, browser=False)
     with _basic_auth_opencode_server(DASHBOARD_PASSWORD) as server:
         authed = httpx.Client(timeout=20)
         try:

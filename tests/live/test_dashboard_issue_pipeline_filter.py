@@ -22,16 +22,16 @@ at the SAME stack::
     $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
     npm run dev -- --port 3123
 
-One-time browser install (the test needs the ``playwright`` package, which is
-deliberately NOT a project dependency)::
+One-time browser install (Playwright is an optional
+live-suite dependency)::
 
-    uv run --with playwright playwright install chromium
+    uv run --extra live playwright install chromium
 
 Run with the live gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 
 Use ``localhost`` (not 127.0.0.1) for the dashboard URL against ``next dev``:
 Next 16 blocks cross-origin dev resources, so 127.0.0.1 breaks the page's
@@ -49,7 +49,9 @@ import time
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
+from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+
+pytestmark = pytest.mark.browser
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -152,31 +154,15 @@ def seeded(_client: httpx.Client) -> dict:
 
 
 @pytest.fixture(scope="module")
-def page(seeded):
-    """One logged-in browser page for the module. The shared gate FAILS
-    (never skips) when the dashboard setup is missing — see the conftest
-    docstring, boot step 4."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    page = ctx.new_page()
-    page.set_default_timeout(15_000)
-    # Log in through the real login form (the proxy gates every other route).
-    page.goto(f"{DASHBOARD_URL}/login")
-    page.fill("#password", DASHBOARD_PASSWORD)
-    page.click('button[type=submit]')
-    try:
-        page.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield page
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(seeded, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture

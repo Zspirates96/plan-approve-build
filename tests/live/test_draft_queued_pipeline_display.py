@@ -48,11 +48,12 @@ Run with the live gate open (env knobs per conftest/module docstring)::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import time
 
@@ -60,7 +61,8 @@ import httpx
 import pytest
 
 from tests.live.conftest import STACK_URL as STACK
-from tests.live.conftest import dashboard_gate
+
+pytestmark = pytest.mark.browser
 
 QUEUE_NS = ["pipeline", "queue"]
 PINS_NS = ["pipeline", "pins"]
@@ -90,6 +92,9 @@ STAGES = [
 # unaffected and stays GREEN.
 FILLER_NS = ["pipeline", "outputs", "it-pipeline-19-fill"]
 FILLER_COUNT = 350
+# The store serializes writes, but a small bounded pool still removes most of
+# the client-side sequential round-trip cost without stampeding Aegra.
+FILLER_WORKERS = 8
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -104,20 +109,34 @@ def _filler_key(n: int) -> str:
     return f"filler-{n:03d}"
 
 
+def _run_bounded(operation, values) -> None:
+    """Run a bounded HTTP operation pool and surface the first worker error.
+
+    The context manager joins every submitted task before propagating an
+    exception, so teardown still sees a deterministic set of attempted keys.
+    """
+    with concurrent.futures.ThreadPoolExecutor(max_workers=FILLER_WORKERS) as pool:
+        futures = [pool.submit(operation, value) for value in values]
+    for future in concurrent.futures.as_completed(futures):
+        future.result()
+
+
 def _seed_filler(client: httpx.Client) -> None:
     """Seed the capped-search filler (see FILLER_NS above — call it AFTER the
-    thread's pin/config exist so the filler lands NEWER than them)."""
-    for n in range(FILLER_COUNT):
+    thread's pin/config exist so every filler lands NEWER than them)."""
+    def put(n: int) -> None:
         r = client.put(
             f"{STACK}/store/items",
             json={"namespace": FILLER_NS, "key": _filler_key(n), "value": {"i": n}},
         )
         assert r.status_code < 300, f"filler write failed: {r.status_code} {r.text}"
 
+    _run_bounded(put, range(FILLER_COUNT))
+
 
 def _delete_filler(client: httpx.Client) -> None:
     """Teardown: remove every filler item (best effort — keys are known)."""
-    for n in range(FILLER_COUNT):
+    def delete(n: int) -> None:
         try:
             client.request(
                 "DELETE",
@@ -126,6 +145,8 @@ def _delete_filler(client: httpx.Client) -> None:
             )
         except Exception:  # noqa: BLE001 - teardown is best effort
             pass
+
+    _run_bounded(delete, range(FILLER_COUNT))
 
 
 def _delete_thread(client: httpx.Client, tid: str) -> None:
@@ -189,30 +210,15 @@ def seeded_filler(_client: httpx.Client):
 
 
 @pytest.fixture(scope="module")
-def page(seeded_store):
-    """One logged-in browser page for the module. FAILS (never skips) without
-    playwright, a password, or a reachable dashboard — same gate as
-    test_issue_stop_edit."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(seeded_store, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture

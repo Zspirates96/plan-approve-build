@@ -23,7 +23,6 @@ both kill cycles fit the 5-minute budget with room at the recipe's 20s.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 
@@ -31,7 +30,7 @@ import httpx
 import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
-from tests.live.conftest import REPO, WORKSPACE, Stack, _up
+from tests.live.conftest import REPO, WORKSPACE, Stack, _up, run_async
 
 KILL_STACK_URL = os.environ.get("PAB_LIVE_KILL_STACK_URL", "")
 KILL_MOCK_URL = os.environ.get("PAB_LIVE_KILL_MOCK_URL", "")
@@ -40,9 +39,11 @@ PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
 CONFIG = "it-watchdog-kill"
 
+pytestmark = pytest.mark.watchdog
+
 SKIP_REASON = (
     "kill-capable stack required: PAB_LIVE_KILL_STACK_URL / "
-    "PAB_LIVE_KILL_MOCK_URL unset or unhealthy — boot it per step 5 of "
+    "PAB_LIVE_KILL_MOCK_URL unset or unhealthy — boot it per step 6 of "
     "tests/live/conftest.py (own database pab_it_kill, a Redis broker on "
     "6380 — the kill path lives in the Redis worker executor — "
     "BG_JOB_TIMEOUT_SECS~20, hang-mode mock on 4101)"
@@ -141,7 +142,7 @@ def _tick(s: Stack) -> None:
         async with httpx.AsyncClient(base_url=s.stack_url, timeout=60) as client:
             await QueueWorker(client, "anonymous").tick()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 def _interrupt_payload(s: Stack, tid: str) -> dict:

@@ -46,7 +46,6 @@ import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import STACK_URL as STACK
-from tests.live.conftest import dashboard_gate
 
 # The REAL-protocol MCP server fixture + its call helpers (the one-shot-guard
 # module owns them): the combined test below drives the reported scenario
@@ -60,11 +59,15 @@ from tests.live.test_mcp_one_shot_guard import (  # noqa: F401
     mcp_url,
 )
 
+pytestmark = pytest.mark.browser
+
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
 
 REGISTRY_NS = ["pipeline", "mcp", "registry"]
 SIGNALS_NS = ["pipeline", "mcp", "signals"]
+PINS_NS = ["pipeline", "pins"]
+THREADS_NS = ["pipeline", "threads"]
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -133,17 +136,46 @@ def _wait_escalated(client: httpx.Client, tid: str, timeout: float = 60.0) -> di
     raise AssertionError(f"thread never reached the escalation decision point: {state}")
 
 
-def _sweep(client: httpx.Client, tid: str) -> None:
-    """Best-effort teardown: the marker (a failed run may leave it pending)
-    and the thread."""
+def _delete_item(client: httpx.Client, namespace: list[str], key: str) -> None:
     try:
         client.request(
             "DELETE",
             f"{STACK}/store/items",
-            json={"namespace": ["pipeline", "events", str(tid)], "key": "agent_error"},
+            json={"namespace": namespace, "key": key},
         )
     except Exception:  # noqa: BLE001 - teardown is best effort
         pass
+
+
+def _sweep(client: httpx.Client, tid: str) -> None:
+    """Best-effort teardown of every store trace a real graph run can leave
+    for one thread (the module-scoped MCP server makes prompt cleanup more
+    important than it was with a per-test server)."""
+    _delete_item(client, ["pipeline", "events", str(tid)], "agent_error")
+    try:
+        r = client.post(
+            f"{STACK}/store/items/search",
+            json={"namespace_prefix": REGISTRY_NS, "limit": 500},
+        )
+        if r.status_code < 300:
+            for item in r.json().get("items", []):
+                value = item.get("value") or {}
+                if str(value.get("thread_id")) == str(tid):
+                    _delete_item(client, REGISTRY_NS, item["key"])
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+    try:
+        r = client.post(
+            f"{STACK}/store/items/search",
+            json={"namespace_prefix": [*SIGNALS_NS, str(tid)], "limit": 100},
+        )
+        if r.status_code < 300:
+            for item in r.json().get("items", []):
+                _delete_item(client, [*SIGNALS_NS, str(tid)], item["key"])
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+    _delete_item(client, PINS_NS, str(tid))
+    _delete_item(client, THREADS_NS, str(tid))
     try:
         client.delete(f"{STACK}/threads/{tid}")
     except Exception:  # noqa: BLE001 - teardown is best effort
@@ -426,30 +458,15 @@ def test_late_report_via_the_real_protocol_escalates(mcp_url, stack):
 
 
 @pytest.fixture(scope="module")
-def page():
-    """One logged-in browser page for the module. FAILS (never skips)
-    without playwright, a password, or a reachable dashboard — same gate as
-    test_retry_cap_boundary."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 def test_escalation_card_shows_the_late_agent_report(page, stack):

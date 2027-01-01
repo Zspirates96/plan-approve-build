@@ -25,12 +25,10 @@ OpenCode on 4100, ``aegra serve`` on 2097, then ``PAB_LIVE=1``).
 
 from __future__ import annotations
 
-import asyncio
-
 import httpx
 
 from plan_approve_build.queue_worker import QueueWorker
-from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import STACK_URL as STACK, run_async
 
 THREADS_NS = ["pipeline", "threads"]  # bare — the dashboard's shape (auto-scoped)
 
@@ -48,7 +46,7 @@ def _reconcile_mirrors() -> None:
         async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
             await QueueWorker(client, "anonymous")._reconcile_thread_mirrors()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 def _seed_thread(

@@ -47,14 +47,13 @@ Postgres checkpoints, and the real graph.
 
 from __future__ import annotations
 
-import asyncio
 import time
 
 import httpx
 import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
-from tests.live.conftest import Stack
+from tests.live.conftest import Stack, run_async
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
@@ -110,7 +109,7 @@ def _tick(s: Stack) -> None:
         async with httpx.AsyncClient(base_url=s.stack_url, timeout=60) as client:
             await QueueWorker(client, "anonymous").tick()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 def test_nextless_zombie_repair_full_loop(stack: Stack):

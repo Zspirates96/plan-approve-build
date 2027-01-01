@@ -10,7 +10,8 @@ headless / wildcard-host command and the documented host-port mapping.
 The probe copies the two tracked Compose files into a temporary project and
 supplies an empty ``.env`` because the base file declares ``env_file: .env``.
 That keeps the check hermetic: it never starts containers, binds the test's
-ephemeral port, or reads operator secrets.
+ephemeral port, or reads operator secrets. The module is marked ``local`` and
+skips cleanly when the Docker CLI is unavailable.
 """
 
 from __future__ import annotations
@@ -25,6 +26,12 @@ import pytest
 
 DOCKER = shutil.which("docker")
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+pytestmark = [
+    pytest.mark.local,
+    pytest.mark.skipif(DOCKER is None, reason="docker CLI not available"),
+]
+
 EXPECTED_SERVICES = {
     "postgres",
     "redis",
