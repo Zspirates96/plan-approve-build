@@ -45,7 +45,6 @@ OpenCode on 4100, ``aegra serve`` on 2097, then ``PAB_LIVE=1``).
 
 from __future__ import annotations
 
-import asyncio
 import os
 import subprocess
 import sys
@@ -58,7 +57,7 @@ import httpx
 import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
-from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import STACK_URL as STACK, run_async
 
 # This checkout's src/ — pinned into the subprocess worker's PYTHONPATH so
 # the poll-loop test runs THIS tree's code, not another checkout's install
@@ -288,13 +287,16 @@ def _wait_paused(client: httpx.Client, tid: str, timeout: float = 90.0) -> dict:
 
 
 def _tick() -> None:
-    """One dispatch pass of the REAL worker against the REAL server."""
+    """One dispatch pass of the REAL worker against the REAL server (the
+    session browser's Playwright sync API keeps a loop running on the main
+    thread, so the pass goes through ``run_async``'s fresh-loop path when
+    one is already running)."""
 
     async def _run() -> None:
         async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
             await QueueWorker(client, "anonymous").tick()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 # --------------------------------------------------------------------------
@@ -702,6 +704,7 @@ def test_stale_queue_items_are_pruned(stack):
     try:
         # A queue item whose thread never existed (404) — pruned on the tick.
         ghost = str(uuid.uuid4())
+        _CREATED_TIDS.append(ghost)
         stack.store_put(QUEUE_NS, ghost, {"enqueued_at": "2026-01-01T00:00:00Z"})
 
         # A real issue queued, then started BY HAND (the "Start now"

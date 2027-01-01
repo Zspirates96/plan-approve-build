@@ -302,6 +302,18 @@ def cleanup(_client: httpx.Client):
     _delete(_client, META_NS, "models")
     for namespace, key in items:
         _delete(_client, namespace, key)
+    # The warning seed gives ``dev`` a Basic-auth password for its local
+    # stand-in. Restore the session-wide no-password invariant afterward so
+    # later real pipeline runs do not inherit it.
+    try:
+        _put(
+            _client,
+            SERVERS_NS,
+            "dev",
+            {"url": MOCK_URL, "workspace": "/repo", "password": None},
+        )
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
 
 
 # --------------------------------------------------------------------------
@@ -313,7 +325,7 @@ def test_active_sessions_proxy_uses_basic_auth_and_session_routes_only(_client: 
     """The new same-origin route really sends ``Authorization: Basic
     opencode:<password>``, reads the active listing and each session record,
     and surfaces a wrong password as 401. It never needs a generation route."""
-    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD, browser=False)
     with _basic_auth_opencode_server(DASHBOARD_PASSWORD) as server:
         authed = httpx.Client(timeout=20)
         try:

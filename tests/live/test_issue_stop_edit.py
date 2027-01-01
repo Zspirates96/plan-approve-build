@@ -47,7 +47,6 @@ unit suite stays server-free and browser-free by design.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 
@@ -56,7 +55,7 @@ import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import MOCK_URL as MOCK
-from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import STACK_URL as STACK, run_async
 
 pytestmark = pytest.mark.browser
 
@@ -199,7 +198,7 @@ def _tick() -> None:
         async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
             await QueueWorker(client, "anonymous").tick()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 # --------------------------------------------------------------------------

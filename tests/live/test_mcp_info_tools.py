@@ -45,7 +45,6 @@ store items.
 
 from __future__ import annotations
 
-import asyncio
 import socket
 import threading
 import time
@@ -60,7 +59,7 @@ from mcp.client.streamable_http import streamable_http_client
 from plan_approve_build.mcp_server import StoreClient, build_app
 from plan_approve_build.mcp_signals import SESSION_META_KEY
 from plan_approve_build.queue_worker import QueueWorker
-from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import STACK_URL as STACK, run_async
 
 REGISTRY_NS = ["pipeline", "mcp", "registry"]
 SIGNALS_NS = ["pipeline", "mcp", "signals"]
@@ -148,7 +147,7 @@ def _reconcile_mirrors() -> None:
         async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
             await QueueWorker(client, "anonymous")._reconcile_thread_mirrors()
 
-    asyncio.run(_run())
+    run_async(_run())
 
 
 def _delete_item(stack, namespace: list[str], key: str) -> None:
@@ -255,7 +254,7 @@ async def _call_tools(url: str, calls: list[tuple[str | None, str, dict]]):
 
 
 def _run(calls):
-    return asyncio.run(calls)
+    return run_async(calls)
 
 
 @pytest.fixture(scope="module")

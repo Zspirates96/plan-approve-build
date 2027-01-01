@@ -238,6 +238,20 @@ def cleanup(_client: httpx.Client):
         _delete(_client, namespace, key)
 
 
+@pytest.fixture(autouse=True)
+def _own_the_pause_flag(_client: httpx.Client):
+    """The pause flag is SHARED store state. Each test's ``finally`` clears
+    it best-effort — a silent delete failure under full-suite load would
+    hand the NEXT test a stopped queue (its "Stop queue" clicks then find
+    the banner toggle reading "Start queue" and fail). Every test in this
+    module therefore re-asserts its STARTING state instead of inheriting it:
+    the unpaused queue the protocol tests click their way through, and the
+    clean flag the next module expects."""
+    _clear_paused(_client)
+    yield
+    _clear_paused(_client)
+
+
 # --------------------------------------------------------------------------
 # 1. The protocol, end to end.
 # --------------------------------------------------------------------------

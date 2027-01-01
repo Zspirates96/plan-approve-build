@@ -129,6 +129,7 @@ without it).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 
@@ -160,6 +161,39 @@ def _gate_open() -> bool:
 # (pytest-timeout — see the module docstring for the Windows
 # process-termination behavior).
 LIVE_TEST_TIMEOUT_SECS = 300
+
+
+def run_async(coro):
+    """Run a live-suite coroutine to completion from synchronous test code.
+
+    ``asyncio.run`` raises when the CALLING thread already has a running
+    event loop — and the shared session browser's Playwright sync API keeps
+    one running on the main thread for as long as the driver is alive (its
+    greenlet bridge marks the dispatcher's loop running — see
+    ``playwright/_impl/_greenlets.py``'s ``wait_for_future``). The session
+    driver outlives every module, so ANY module after the first browser
+    module must not assume a bare ``asyncio.run`` works.
+
+    When a loop is already running the coroutine goes to a fresh loop on a
+    worker thread instead; every coroutine the live suite runs is
+    network-bound (httpx / QueueWorker / MCP protocol), so both call shapes
+    behave identically. The same pattern the guarded ``_tick``/``_run``
+    helpers in the browser modules use — centralized here so the new modules
+    don't have to rediscover it.
+    """
+    if asyncio.events._get_running_loop() is not None:
+        import concurrent.futures
+
+        def _fresh_loop():
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(coro)
+            finally:
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_fresh_loop).result()
+    return asyncio.run(coro)
 
 
 def pytest_collection_modifyitems(config, items):

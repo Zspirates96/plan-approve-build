@@ -38,7 +38,11 @@ import os
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
+from tests.live.conftest import (  # noqa: E402
+    STACK_URL as STACK,
+    dashboard_gate,
+    run_async,
+)
 
 pytestmark = pytest.mark.api
 
@@ -96,7 +100,7 @@ def _allocate_parallel(client: httpx.Client, n: int) -> list[str]:
 
             return await asyncio.gather(*(one() for _ in range(n)))
 
-    return asyncio.run(_go())
+    return run_async(_go())
 
 
 def _read_seq(client: httpx.Client) -> object:

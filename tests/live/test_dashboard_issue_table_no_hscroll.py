@@ -317,8 +317,9 @@ def seeded(_client: httpx.Client) -> dict:
         _drop_queue_item(_client, ids["ghost"])
         _drop_store_item(_client, PINS_NS, ids["active"])
         _drop_store_item(_client, CONFIGS_NS, CONFIG)
-        for role in ("dev", "test", "production"):
-            _drop_store_item(_client, SERVERS_NS, role)
+        # Leave the server registry in place: setup wrote the session-wide
+        # invariant values, and deleting them would starve later modules now
+        # that the shared seed runs once per session.
         # The threads: the three seeds AND the active thread (_drop_thread
         # cancels its interrupted run first).
         for tid in (ids["draft"], ids["queued"], ids["legacy"], ids["active"]):

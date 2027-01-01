@@ -106,6 +106,19 @@ def _wait_until(ready, *, timeout: float, description: str) -> None:
     pytest.fail(f"timed out waiting for {description}", pytrace=False)
 
 
+def _http_probe(url: str) -> int | None:
+    """One readiness poll; connection errors mean "not up YET".
+
+    A listener can still be starting when the first poll lands. Let the
+    caller's deadline own the failure instead of escaping through ``ready()``
+    on the first refused/timed-out connection.
+    """
+    try:
+        return httpx.get(url, timeout=1).status_code
+    except httpx.HTTPError:
+        return None
+
+
 def _stop(proc: subprocess.Popen[str]) -> None:
     """Terminate an OpenCode server AND its MCP children.
 
@@ -244,8 +257,7 @@ def _start_mcp(token: str, port: int | None = None) -> tuple[str, uvicorn.Server
     thread.start()
     url = f"http://127.0.0.1:{port}/mcp"
     _wait_until(
-        lambda: httpx.get(f"{url.rsplit('/', 1)[0]}/health", timeout=1).status_code
-        == 200,
+        lambda: _http_probe(f"{url.rsplit('/', 1)[0]}/health") == 200,
         timeout=20,
         description="pipeline MCP health route",
     )
@@ -309,9 +321,11 @@ def runtime_server():
         )
         try:
             _wait_until(
-                lambda: httpx.get(
-                    f"http://127.0.0.1:{opencode_port}", timeout=1
-                ).status_code < 500,
+                lambda: (
+                    (status := _http_probe(f"http://127.0.0.1:{opencode_port}"))
+                    is not None
+                    and status < 500
+                ),
                 timeout=30,
                 description="OpenCode HTTP listener",
             )
