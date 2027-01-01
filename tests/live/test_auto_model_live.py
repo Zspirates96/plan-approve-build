@@ -36,7 +36,7 @@ import time
 import httpx
 import pytest
 
-from tests.live.conftest import MOCK_URL, STACK_URL as STACK
+from tests.live.conftest import MOCK_URL, STACK_URL as STACK, run_async
 
 PINS_NS = ["pipeline", "pins"]
 META_NS = ["pipeline", "meta"]
@@ -575,3 +575,67 @@ def test_sync_never_re_counts_a_released_session(stack, _client, cleanup):
     }
     # And the sync placed NO holder for the released session.
     assert _get_holder(_client, "tid-released-it12", "plan") is None
+
+
+def test_restart_sync_rebuilds_the_table_over_real_http(stack, _client, cleanup):
+    """The RESTART sync point over real HTTP: the queue worker's restart
+    rebuild (``_sync_model_load_restart`` — its sync HTTP store + services
+    shim against the REAL Aegra store API and the REAL mock server) places
+    the pipeline holder for a registered active session, the external holder
+    for a foreign one, and prunes the orphan whose session finished — the
+    user-scoped namespaces the worker passes land where the nodes read."""
+    threads, items = cleanup
+    # An orphan holder (its session is NOT active) — the sync must prune it.
+    orphan_key = _seed_holder(
+        _client, MODEL_A, thread_id="tid-orphan", stage_key="plan",
+        session="ses_orphan_gone",
+    )
+    items.append(([*MODEL_LOAD_NS, "dev"], orphan_key))
+    # A REGISTERED active session (role dev, no released_at) — the sync
+    # places its PIPELINE holder (keyed by the entry's thread/stage).
+    _mock_active(
+        _client, {"ses_registered_it12": {"providerID": "acme", "id": "auto-b"}}
+    )
+    _seed_registry(
+        _client,
+        "ses_registered_it12",
+        {
+            "session": "ses_registered_it12",
+            "thread_id": "tid-reg-it12",
+            "user_id": "anonymous",
+            "stage_id": "review",
+            "stage_key": "review:0",
+            "kind": "review",
+            "role": "dev",
+            "run_id": "run-reg-it12",
+            "model": MODEL_B,
+            "at": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    items.append((REGISTRY_NS, "ses_registered_it12"))
+    items.append(([ *MODEL_LOAD_NS, "dev"], "tid-reg-it12/review:0"))
+    # A FOREIGN active session — the sync places its EXTERNAL holder.
+    _mock_active(
+        _client, {"ses_foreign_it12": {"providerID": "acme", "id": "auto-a"}}
+    )
+
+    async def go():
+        from plan_approve_build.queue_worker import QueueWorker
+
+        async with httpx.AsyncClient(base_url=STACK) as client:
+            QueueWorker(client, "anonymous")._sync_model_load_restart(STACK)
+
+    run_async(go())
+
+    # The registered session's PIPELINE holder landed (keyed by the entry's
+    # thread/stage — attributed by the session's pinned model).
+    reg_holder = _get_holder(_client, "tid-reg-it12", "review:0")
+    assert isinstance(reg_holder, dict), reg_holder
+    assert reg_holder["model"] == MODEL_B
+    assert reg_holder["session"] == "ses_registered_it12"
+    # The foreign session's EXTERNAL holder landed.
+    ext_holder = _get_holder(_client, "external", "ses_foreign_it12")
+    assert isinstance(ext_holder, dict), ext_holder
+    assert ext_holder["model"] == MODEL_A
+    # The orphan's holder was PRUNED (its session is not active).
+    assert _get_holder(_client, "tid-orphan", "plan") is None
