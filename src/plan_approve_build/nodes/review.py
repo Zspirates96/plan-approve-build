@@ -132,6 +132,7 @@ def make_review_node(
                 f"your review was re-run — re-run "
                 f"`git diff {base}...HEAD` and re-review the current diff",
                 feedback_section + test_evidence_section,
+                kind="review",
             )
         else:
             # Plan review: the plan stage's OUTPUT is the review subject —
@@ -161,6 +162,7 @@ def make_review_node(
             retry_prompt = prompts.continue_prompt(
                 "your review was re-run — re-review the current plan",
                 feedback_section + f"\n<plan>\n{plan}\n</plan>\n",
+                kind="review",
             )
 
         count = work.reviewers or 1

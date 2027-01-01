@@ -128,6 +128,7 @@ def make_test_node(
         retry_prompt = prompts.continue_prompt(
             "re-run against the current head and address the attached findings or feedback",
             feedback + previous_failures,
+            kind="test",
         )
         _text, signal, sess = run_stage_agent(
             state,

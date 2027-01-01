@@ -1,9 +1,10 @@
 """Stage prompt templates.
 
 Prompts belong to the engine, not the topology. Each stage template ends with
-its reporting tool; resumed retries get the short :data:`CONTINUE` prompt.
-Injected content is tagged so Markdown inside a value cannot become prompt
-structure.
+its reporting tool; resumed retries get the short :data:`CONTINUE` prompt — a
+known stage kind names its reporting tool in the closing line (the agent
+resubmits its output through it). Injected content is tagged so Markdown
+inside a value cannot become prompt structure.
 """
 
 from __future__ import annotations
@@ -268,7 +269,7 @@ If a PR already exists, call `pr_submit` (`pipeline_pr_submit`) with a short res
 
 CONTINUE = """You are being re-run: {reason}.
 {injected_section}
-Resume the briefed task and finish with your stage's `pipeline` MCP tool."""
+{finish}"""
 
 # -- the in-wait channel monitor's prompts (nodes/agents.py:_ChannelMonitor) --
 # The monitor watches a waiting stage's session: IDLE without a report on
@@ -283,8 +284,8 @@ Resume the briefed task and finish with your stage's `pipeline` MCP tool."""
 NUDGE_MARKER = "PIPELINE-STAGE-NUDGE"
 
 # The stage kinds' reporting tools (the prompts above name them per kind —
-# the nudge names the SAME tool, so the corrective points at what the brief
-# already requires).
+# the nudge AND the resumed-session continuation name the SAME tool, so the
+# corrective points at what the brief already requires).
 _STAGE_TOOLS = {
     "plan": "pipeline_plan_submit",
     "implement": "pipeline_implement_submit",
@@ -341,10 +342,30 @@ def render(override: str | None, default: str, **variables: str) -> str:
         return template
 
 
-def continue_prompt(reason: str, injected_section: str = "") -> str:
-    """Build the short resumed-session prompt."""
+def continue_prompt(
+    reason: str, injected_section: str = "", kind: str | None = None
+) -> str:
+    """Build the short resumed-session prompt.
+
+    ``kind`` (the stage kind) names the stage's submit tool in the closing
+    line — the agent RESUBMITS its output through it, exactly as the full
+    brief's Report section requires (the generic wording is the fallback for
+    an unknown kind)."""
     injected = str(injected_section or "").strip()
+    tool = _STAGE_TOOLS.get((kind or "").strip().lower())
+    if tool:
+        finish = (
+            f"Resume the briefed task and finish by resubmitting your output "
+            f"with the `{tool}` tool — the tool call is the stage result. "
+            f"Call it once, then stop."
+        )
+    else:
+        finish = (
+            "Resume the briefed task and finish with your stage's "
+            "`pipeline` MCP tool."
+        )
     return CONTINUE.format(
         reason=reason.strip(),
         injected_section=f"\n\n{injected}\n" if injected else "",
+        finish=finish,
     )

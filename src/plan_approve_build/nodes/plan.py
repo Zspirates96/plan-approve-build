@@ -77,6 +77,7 @@ def make_plan_node(
             prompts.feedback_section(
                 state.get("feedback"), "feedback from the previous round"
             ),
+            kind="plan",
         )
         text, _signal, sess = run_stage_agent(
             state,

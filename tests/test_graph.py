@@ -2639,6 +2639,13 @@ def test_prompt_templates_render_their_complete_variable_contract():
             "pipeline_pr_submit",
         ),
         (
+            prompts.continue_prompt("REASON_SENTINEL", feedback, kind="implement"),
+            {},
+            "REASON_SENTINEL",
+            "pipeline_implement_submit",
+        ),
+        (
+            # Unknown kind: the generic closing line is the fallback.
             prompts.continue_prompt("REASON_SENTINEL", feedback),
             {},
             "REASON_SENTINEL",
@@ -3243,6 +3250,10 @@ def test_stop_continue_reuses_the_tracked_interrupted_session():
     assert prompts[1].startswith("You are being re-run")
     assert "stopped by user" in prompts[1]
     assert "IMPLEMENTATION stage" not in prompts[1]
+    # The continuation names the stage's submit tool: the resumed agent
+    # resubmits its output through it (stop-and-retry included — the retried
+    # node builds the same CONTINUE the gate-reject bounce gets).
+    assert "pipeline_implement_submit" in prompts[1]
 
 
 # The store double is the SHARED FakeStore (tests/mock_opencode.py — put /

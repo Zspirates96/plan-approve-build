@@ -291,6 +291,7 @@ def make_pr_node(
             retry_prompt = prompts.continue_prompt(
                 "your pull-request was sent back",
                 feedback_section,
+                kind="pr",
             )
         body, signal, sess = run_stage_agent(
             state,

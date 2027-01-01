@@ -2020,7 +2020,10 @@ The node supplies this variable contract:
   after syncing when it needs one.
 - REDO_SYNC / FINISH_INTERRUPTED: fresh branch refs plus `feedback_section`
   when feedback exists. CONTINUE receives only `reason` and the newly injected
-  sections.
+  sections — and when the node passes its stage `kind`, its closing line names
+  the stage's `pipeline_*_submit` tool and tells the agent to RESUBMIT its
+  output through it (the resumed agent never ends a feedback turn without
+  reporting); an unknown kind falls back to the generic MCP-tool wording.
 
 **The override applies to the first session send only.** A resumed retry gets
 the built-in short `CONTINUE` prompt; a recreated session (including a model

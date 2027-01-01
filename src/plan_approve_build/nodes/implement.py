@@ -78,6 +78,7 @@ def make_implement_node(
         retry_prompt = prompts.continue_prompt(
             "your implementation was sent back",
             prompts.feedback_section(state.get("feedback"), "feedback to address"),
+            kind="implement",
         )
         text, signal, sess = run_stage_agent(
             state,
