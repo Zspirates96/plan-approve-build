@@ -40,7 +40,7 @@ run with the gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 """
 
 from __future__ import annotations
@@ -52,7 +52,8 @@ import pytest
 
 from tests.live.conftest import MOCK_URL as MOCK  # noqa: E402
 from tests.live.conftest import STACK_URL as STACK  # noqa: E402
-from tests.live.conftest import dashboard_gate  # noqa: E402
+
+pytestmark = pytest.mark.browser
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -154,30 +155,15 @@ def _wait_verify_escalation(stack, tid: str, timeout: float = 150.0) -> dict:
 
 
 @pytest.fixture(scope="module")
-def page():
-    """One logged-in browser page for the module. FAILS (never skips)
-    without playwright, a password, or a reachable dashboard — the shared
-    gate (tests/live/conftest.py's ``dashboard_gate``)."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 def test_escalation_card_prefills_the_recorded_retry_command(page, stack):

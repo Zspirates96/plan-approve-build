@@ -67,7 +67,7 @@ Run with the live gate open (env knobs per conftest/module docstring)::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live/test_attention_sound.py -q
+    uv run --extra live pytest tests/live/test_attention_sound.py -q
 
 The browser tests FAIL loudly (never skip) without playwright,
 ``PAB_DASHBOARD_PASSWORD``, or a reachable dashboard — a missing dashboard
@@ -86,7 +86,8 @@ import pytest
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import MOCK_URL as MOCK
 from tests.live.conftest import STACK_URL as STACK
-from tests.live.conftest import dashboard_gate
+
+pytestmark = pytest.mark.browser
 
 PINS_NS = ["pipeline", "pins"]
 CONFIGS_NS = ["pipeline", "configs"]
@@ -236,8 +237,9 @@ def _delete_thread(client: httpx.Client, tid: str) -> None:
 @pytest.fixture(scope="module")
 def seeded_store(_client: httpx.Client):
     """The store fixtures the run-based test needs: one pipeline config
-    (plan -> gate1) and the servers registry pointing every role at the mock
-    OpenCode server. Teardown removes everything it seeded."""
+    (plan -> gate1). The server registry is a session-wide live-stack
+    invariant; this module reasserts it for standalone runs and leaves it in
+    place afterward."""
     try:
         _client.post(f"{MOCK}/_mock/reset")
         for role in ("dev", "test", "production"):
@@ -262,38 +264,19 @@ def seeded_store(_client: httpx.Client):
         yield
     finally:
         _client.request("DELETE", f"{STACK}/store/items", json={"namespace": CONFIGS_NS, "key": CONFIG})
-        for role in ("dev", "test", "production"):
-            _client.request("DELETE", f"{STACK}/store/items", json={"namespace": ["pipeline", "servers"], "key": role})
 
 
 @pytest.fixture(scope="module")
-def page(seeded_store):
-    """One logged-in browser page for the module, with the SOUND STUB
-    installed as an init script (it must replace ``window.AudioContext``
-    before ANY page script runs). FAILS (never skips) without playwright, a
-    password, or a reachable dashboard — same gate as the other dashboard
-    live modules."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    ctx.add_init_script(SOUND_STUB)
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(seeded_store, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+        configure_context=lambda ctx: ctx.add_init_script(SOUND_STUB),
+    ) as page:
+        yield page
 
 
 @pytest.fixture
@@ -383,7 +366,9 @@ def test_new_attention_item_chimes_once_and_stays_flat(page, _client, seed_threa
 
     # One more poll cycle later the SAME item must stay silent (the
     # seen-set diff already consumed it).
-    page.wait_for_timeout(12_000)
+    # One production poll interval is sufficient to prove the seen-set did
+    # not announce the same item again.
+    page.wait_for_timeout(10_500)
     assert _chimes(page) == 1, "the chime repeated for an item that was already announced"
 
 
@@ -455,8 +440,9 @@ def test_existing_backlog_seeds_silently(page, _client, seed_thread):
     page.goto(f"{DASHBOARD_URL}/issues")
     page.wait_for_selector("text=Attention sound backlog one", timeout=25_000)
     page.wait_for_selector("text=Attention sound backlog two", timeout=25_000)
-    # Two full poll cycles (10s each): the seen-set diff must stay empty.
-    page.wait_for_timeout(22_000)
+    # One full poll interval proves the backlog was not announced on load or
+    # by the next seen-set diff.
+    page.wait_for_timeout(10_500)
     assert _chimes(page) == 0, (
         "the pre-existing attention backlog chimed on load or poll"
     )
@@ -523,7 +509,7 @@ def test_batch_of_new_attention_items_chimes_once(page, _client, seed_thread):
         "a batch of new attention items did not chime exactly once"
     )
     # One more poll cycle: both items sit in the seen-set — silence.
-    page.wait_for_timeout(11_500)
+    page.wait_for_timeout(10_500)
     assert _chimes(page) == 1, "the batch chime repeated on a later poll"
 
 

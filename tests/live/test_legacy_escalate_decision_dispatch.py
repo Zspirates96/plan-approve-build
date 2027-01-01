@@ -21,7 +21,7 @@ with --stack-url, Aegra 2097 from THIS checkout — no dashboard needed).
 Run with the live gate open::
 
     $env:PAB_LIVE="1";
-    uv run --with playwright pytest tests/live/test_legacy_escalate_decision_dispatch.py -q
+    uv run --extra live pytest tests/live/test_legacy_escalate_decision_dispatch.py -q
 """
 
 from __future__ import annotations

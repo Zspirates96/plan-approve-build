@@ -17,6 +17,21 @@ dependencies = [
     "uvicorn>=0.55.0",
 ]
 
+[project.optional-dependencies]
+live = [
+    "playwright>=1.56.0",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "stack: requires the shared Aegra/mock live stack",
+    "browser: requires Playwright and a real browser context",
+    "api: HTTP-only dashboard contract (no Playwright import)",
+    "local: standalone local-tooling probe; PAB_LIVE alone gates it",
+    "slow_window: deliberately holds a real-time execution window open",
+    "watchdog: requires the optional platform-kill stack",
+]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

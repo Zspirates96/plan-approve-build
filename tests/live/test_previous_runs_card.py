@@ -36,7 +36,7 @@ Run with the live gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 """
 
 from __future__ import annotations
@@ -49,7 +49,9 @@ import time
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
+from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+
+pytestmark = pytest.mark.browser
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -86,10 +88,10 @@ STALE_OLD_RUN_CHARS = len(STALE_OLD_RUN_FULL)
 # The NEW run's output (the delayed command's reply) — lands in the store's
 # latest-run key when the node returns.
 STALE_NEW_FULL = "NEW RUN FULL MARKER\n" + ("filler line\n" * 200)
-# The window: long enough for the page to load, open the panel, expand the
-# wrapper + BOTH entries and assert (the issue route is pre-warmed below so
-# the next-dev compile cannot eat the window).
-STALE_DELAY_SECS = 60
+# The route is pre-warmed below, so this only has to cover the in-flight DOM
+# assertions. The tests fail immediately if the run closes before those
+# observations, rather than silently exercising the completed state.
+STALE_DELAY_SECS = 15
 
 
 def _chars_re(n: int) -> re.Pattern[str]:
@@ -206,30 +208,15 @@ def agent_seed(_client: httpx.Client) -> dict:
 
 
 @pytest.fixture(scope="module")
-def browser_page(agent_seed):
-    """One logged-in browser page for the module (same pattern as the
-    labels suite: the shared gate FAILS — never skips — when the dashboard
-    setup is missing)."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    page = ctx.new_page()
-    page.set_default_timeout(15_000)
-    page.goto(f"{DASHBOARD_URL}/login")
-    page.fill("#password", DASHBOARD_PASSWORD)
-    page.click('button[type=submit]')
-    try:
-        page.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield page
-    ctx.close()
-    browser.close()
-    driver.stop()
+def browser_page(agent_seed, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as browser_page:
+        yield browser_page
 
 
 def _open_thread(page, tid: str, stage: str = "impl") -> None:
@@ -473,7 +460,27 @@ def _begin_stale_window(
         time.sleep(0.5)
     else:
         pytest.fail("the run never checkpointed a pending node")
+    assert st.get("next"), st
+    assert not st.get("interrupts"), st
     return tid, run_thread, errors, items_ns
+
+
+def _assert_window_open(stack, tid, run_thread, errors) -> None:
+    """Fail fast if the delayed command completed before an in-flight
+    observation could be made (a shorter window must never silently turn the
+    contract into a completed-state assertion).
+
+    ``stack.start`` blocks on ``/runs/wait`` until the run leaves the node,
+    so the helper thread is ALIVE exactly while the window is open.
+    """
+    assert run_thread.is_alive(), (
+        "the stale window closed before the in-flight assertion"
+    )
+    assert not errors, f"the run failed during the window: {errors!r}"
+    values = stack.values(tid)
+    assert values.get("status") not in ("done", "cancelled", "draft", "queued"), (
+        values.get("status")
+    )
 
 
 def _end_stale_window(stack, tid, items_ns) -> None:
@@ -497,6 +504,7 @@ def _end_stale_window(stack, tid, items_ns) -> None:
         pass
 
 
+@pytest.mark.slow_window
 def test_stale_inflight_entry_loads_plain_key_full_output(stack, browser_page):
     """THE stale-window contract, on a REAL in-flight rerun: while the deploy
     node runs (its command delayed via the mock's ``delay_secs``), the
@@ -514,6 +522,7 @@ def test_stale_inflight_entry_loads_plain_key_full_output(stack, browser_page):
     below (it shows its OWN view, never the superseded run's loaded text)."""
     tid, run_thread, errors, items_ns = _begin_stale_window(stack, browser_page)
     try:
+        _assert_window_open(stack, tid, run_thread, errors)
         # --- THE WINDOW: the superseded run is the newest previous run ---
         browser_page.reload()
         _open_panel(browser_page, "deploy")
@@ -527,6 +536,7 @@ def test_stale_inflight_entry_loads_plain_key_full_output(stack, browser_page):
             == "latest completed run"
         )
         entry = entries.nth(1)
+        _assert_window_open(stack, tid, run_thread, errors)
         entry.locator("summary").click()
         # The PLAIN key's FULL output renders directly ...
         browser_page.wait_for_function(
@@ -575,6 +585,7 @@ def test_stale_inflight_entry_loads_plain_key_full_output(stack, browser_page):
         _end_stale_window(stack, tid, items_ns)
 
 
+@pytest.mark.slow_window
 def test_stale_entry_after_rerun_completes_shows_its_own_preview(
     stack, browser_page
 ):
@@ -591,13 +602,14 @@ def test_stale_entry_after_rerun_completes_shows_its_own_preview(
     under the new key when it has one), so the superseded item can never
     render under the transformed entry."""
     tid, run_thread, errors, items_ns = _begin_stale_window(
-        stack, browser_page, delay_secs=40
+        stack, browser_page, delay_secs=STALE_DELAY_SECS
     )
     try:
         browser_page.reload()
         _open_panel(browser_page, "deploy")
         entries = _previous_run_entries(browser_page, "deploy")
         entries.nth(1).wait_for(state="visible", timeout=10_000)
+        _assert_window_open(stack, tid, run_thread, errors)
         # Expand the unarchived entry during the window — it loads the plain
         # key's FULL text (the state the transformation then inherits).
         entries.nth(1).locator("summary").click()
@@ -632,6 +644,7 @@ def test_stale_entry_after_rerun_completes_shows_its_own_preview(
         _end_stale_window(stack, tid, items_ns)
 
 
+@pytest.mark.slow_window
 def test_stale_entry_transform_autoloads_its_own_run_item(stack, browser_page):
     """The PRODUCTION-relevant transformation: with attempts tracked, the
     superseded in-flight entry becomes an archived entry carrying a RUN
@@ -646,13 +659,14 @@ def test_stale_entry_transform_autoloads_its_own_run_item(stack, browser_page):
     with a run pointer shows its own full output right away, with no manual
     re-expand."""
     tid, run_thread, errors, items_ns = _begin_stale_window(
-        stack, browser_page, delay_secs=40, extra_values={"attempts": {"deploy": 1}}
+        stack, browser_page, delay_secs=STALE_DELAY_SECS, extra_values={"attempts": {"deploy": 1}}
     )
     try:
         browser_page.reload()
         _open_panel(browser_page, "deploy")
         entries = _previous_run_entries(browser_page, "deploy")
         entries.nth(1).wait_for(state="visible", timeout=10_000)
+        _assert_window_open(stack, tid, run_thread, errors)
         # Expand the unarchived entry during the window — it loads the plain
         # key's FULL text (the state the transformation then inherits).
         entries.nth(1).locator("summary").click()

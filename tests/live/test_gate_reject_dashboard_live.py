@@ -29,7 +29,7 @@ the live gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live/test_gate_reject_dashboard_live.py -q
+    uv run --extra live pytest tests/live/test_gate_reject_dashboard_live.py -q
 """
 
 from __future__ import annotations
@@ -45,7 +45,9 @@ import httpx
 import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate
+from tests.live.conftest import STACK_URL as STACK
+
+pytestmark = pytest.mark.browser
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -202,30 +204,15 @@ def _tick() -> None:
 
 
 @pytest.fixture(scope="module")
-def page():
-    """One logged-in browser page for the module. FAILS (never skips)
-    without playwright, a password, or a reachable dashboard — same gate as
-    the other dashboard live modules."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(20_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=20000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture

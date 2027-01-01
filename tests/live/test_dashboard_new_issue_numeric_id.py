@@ -29,7 +29,7 @@ Run with the live gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live/test_dashboard_new_issue_numeric_id.py -q
+    uv run --extra live pytest tests/live/test_dashboard_new_issue_numeric_id.py -q
 
 NOTE: ``PAB_DASHBOARD_URL`` must use the SAME host the dev server was booted
 with (``localhost``, not ``127.0.0.1``): Next 16 blocks CROSS-ORIGIN dev
@@ -38,9 +38,9 @@ request"), and without HMR the page never hydrates — the login form's React
 handler never attaches, a click submits the form NATIVELY (a GET to
 ``/login?password=...``), and every browser test times out at login.
 
-The browser tests SKIP without playwright, ``PAB_DASHBOARD_PASSWORD``, or a
-reachable dashboard — the unit suite stays server-free and browser-free by
-design.
+When the live gate is open, the browser tests FAIL loudly without the live
+extra, ``PAB_DASHBOARD_PASSWORD``, or a reachable dashboard; the unit suite
+stays server-free and browser-free by design.
 """
 
 from __future__ import annotations
@@ -51,7 +51,9 @@ import re
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate
+from tests.live.conftest import STACK_URL as STACK
+
+pytestmark = pytest.mark.browser
 
 META_NS = ["pipeline", "meta"]
 QUEUE_NS = ["pipeline", "queue"]
@@ -161,30 +163,15 @@ def seeded_store(_client: httpx.Client):
 
 
 @pytest.fixture(scope="module")
-def page(seeded_store):
-    """One logged-in browser page for the module. FAILS (never skips) without
-    playwright, a password, or a reachable dashboard — same gate as the
-    other dashboard browser modules."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(15_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+def page(seeded_store, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 @pytest.fixture

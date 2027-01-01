@@ -34,7 +34,7 @@ Run with the live gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 """
 
 from __future__ import annotations
@@ -46,7 +46,9 @@ import time
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
+from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+
+pytestmark = pytest.mark.browser
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -58,9 +60,9 @@ RUN_MODEL = "anthropic/claude-sonnet-4-5"
 
 # --- the running-node seed --------------------------------------------------
 RUN_CMD = "detail-timing-running-demo"
-# The window: long enough for the page to load and assert the running card
-# (the route is pre-warmed below so the next-dev compile cannot eat it).
-RUN_DELAY_SECS = 45
+# The route is pre-warmed below, so this only has to cover the running-card
+# assertions. The test fails if the window closes before those observations.
+RUN_DELAY_SECS = 15
 
 
 @pytest.fixture(scope="module")
@@ -151,30 +153,15 @@ def seeded(_client: httpx.Client) -> dict:
 
 
 @pytest.fixture(scope="module")
-def browser_page(seeded):
-    """One logged-in browser page for the module (same pattern as the
-    previous-runs suite: the shared gate FAILS — never skips — when the
-    dashboard setup is missing)."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    page = ctx.new_page()
-    page.set_default_timeout(15_000)
-    page.goto(f"{DASHBOARD_URL}/login")
-    page.fill("#password", DASHBOARD_PASSWORD)
-    page.click('button[type=submit]')
-    try:
-        page.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield page
-    ctx.close()
-    browser.close()
-    driver.stop()
+def browser_page(seeded, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as browser_page:
+        yield browser_page
 
 
 def _open_thread(page, tid: str, stage: str = "impl") -> None:
@@ -220,6 +207,7 @@ def test_completed_node_card_shows_took_from_node_runs(browser_page, seeded):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.slow_window
 def test_running_node_shows_started_and_the_marker_lifecycle(stack, browser_page):
     """THE live-marker contract, end to end on a real run: the timing wrapper
     writes ``pipeline/nodes/<thread_id>/<stage_id>`` when the deploy node
@@ -326,6 +314,12 @@ def test_running_node_shows_started_and_the_marker_lifecycle(stack, browser_page
         assert marker is not None, "the running node's live marker never landed"
         assert marker["run"] == 1
         assert marker["started_at"]
+        # ``stack.start`` blocks on /runs/wait until the run leaves the node:
+        # the thread is alive exactly while the window is open.
+        assert run_thread.is_alive(), (
+            "the running window closed before the marker observation"
+        )
+        assert not errors, f"the run failed during the window: {errors!r}"
 
         page.reload()
         page.wait_for_selector("#panel-deploy summary", timeout=30_000)

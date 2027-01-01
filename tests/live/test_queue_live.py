@@ -33,10 +33,11 @@ The mock OpenCode server is the only fake (same pattern as the rest of
 ``tests/live``). No worker process is needed for the tick tests — they
 drive ``QueueWorker.tick()`` directly.
 
-ISOLATION — slot counting is global per user, and the inherited live tests
-leave gate-paused threads behind: every test here STARTS by draining all
-pipeline threads + queue items + the concurrency setting (``_drain``), so
-the slot count always begins clean.
+ISOLATION — slot counting is global per user, and earlier live modules can
+leave gate-paused threads behind. This module performs one whole-namespace
+drain before its first test, then each test cleans only the threads and queue
+items it creates. That keeps the slot count clean without repeating an
+expensive global scan after every test.
 
 Booting: see ``tests/live/conftest.py`` (isolated postgres on 5433, mock
 OpenCode on 4100, ``aegra serve`` on 2097, then ``PAB_LIVE=1``).
@@ -54,6 +55,7 @@ import uuid
 from pathlib import Path
 
 import httpx
+import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import STACK_URL as STACK
@@ -68,6 +70,11 @@ META_NS = ["pipeline", "meta"]
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
+
+# Thread ids created through this module's helpers. The function fixture below
+# removes them after each test; the module fixture performs the one expensive
+# whole-namespace drain before the first test.
+_CREATED_TIDS: list[str] = []
 
 
 # --------------------------------------------------------------------------
@@ -118,6 +125,67 @@ def _drain(client: httpx.Client) -> None:
     )
 
 
+def _delete_thread_for_test(client: httpx.Client, tid: str) -> None:
+    """Best-effort per-test thread cleanup (cancel a blocking run first)."""
+    try:
+        r = client.delete(f"{STACK}/threads/{tid}")
+        if r.status_code == 404:
+            return
+        if r.status_code >= 400:
+            rr = client.get(f"{STACK}/threads/{tid}/runs")
+            for run in (rr.json() if rr.status_code < 300 else []):
+                client.post(f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel")
+            time.sleep(1)
+            client.delete(f"{STACK}/threads/{tid}")
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+
+
+def _delete_queue_and_pin(client: httpx.Client, tid: str) -> None:
+    for namespace in (QUEUE_NS, ["pipeline", "pins"]):
+        try:
+            client.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": namespace, "key": tid},
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _drain_namespace_once(_client: httpx.Client):
+    """One whole-namespace drain before the module's first test.
+
+    Individual tests clean only the threads/items they create; repeated
+    whole-namespace scans grew with every thread left by earlier modules.
+    """
+    _drain(_client)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_created_threads(_client: httpx.Client):
+    _CREATED_TIDS.clear()
+    yield
+    for tid in reversed(_CREATED_TIDS):
+        _delete_queue_and_pin(_client, tid)
+        _delete_thread_for_test(_client, tid)
+    _CREATED_TIDS.clear()
+    # The old per-test drain also reset these two settings; keep the
+    # "default slot count, dispatching unpaused" guarantee for the next test
+    # without repeating the expensive whole-namespace scan.
+    for key in ("queue_concurrency", "queue_paused"):
+        try:
+            _client.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": META_NS, "key": key},
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
 def _seed_draft(stack, tag: str) -> str:
     """A drafted issue in the new-issue flow's shape: thread (graph +
     graph_id metadata) + config pin + draft state write."""
@@ -128,6 +196,7 @@ def _seed_draft(stack, tag: str) -> str:
     )
     assert r.status_code < 300, r.text
     tid = r.json()["thread_id"]
+    _CREATED_TIDS.append(tid)
     stack.store_put(["pipeline", "pins"], tid, {"name": config["name"], "config": config})
     r = stack.client.post(
         f"{STACK}/threads/{tid}/state",
@@ -234,7 +303,6 @@ def _tick() -> None:
 
 
 def test_start_enqueues_and_worker_dispatches(stack):
-    _drain(stack.client)
     tid = _seed_draft(stack, "dispatch")
 
     # A draft runs nothing (unchanged behavior).
@@ -270,8 +338,6 @@ def test_fifo_order_and_gate_pause_releases_the_slot(stack):
     oldest WAITING issue starts while it is still paused, and the FIFO
     order among the waiting issues is untouched (b, enqueued before c,
     starts first)."""
-    _drain(stack.client)  # no concurrency item -> default 1
-
     # First issue: dispatched, pauses at gate1 — it holds NO slot.
     a = _seed_draft(stack, "fifo-a")
     _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
@@ -310,7 +376,6 @@ def test_fifo_order_and_gate_pause_releases_the_slot(stack):
 
 
 def test_decision_item_resumes_a_paused_issue_at_the_top(stack):
-    _drain(stack.client)
     config = stack.put_config("it-queue-resume", [PLAN_STAGE, GATE1])
     a = _seed_draft(stack, "resume-a")
     stack.store_put(
@@ -393,7 +458,7 @@ def test_escalated_issue_releases_its_slot(stack):
     it starts on the next tick while the escalation is still pending —
     under the old contract (escalated held a slot) the second issue would
     wait behind the pending human decision."""
-    _drain(stack.client)  # no concurrency item -> default 1
+
     # Arm BEFORE the dispatch: the plan stage's agent prompt dies like a
     # crashed server -> stage_error escalation -> the run pauses at the
     # escalation decision point (interrupt kind "escalation").
@@ -468,7 +533,7 @@ def test_kind_guard_prunes_a_stale_gate_decision_on_a_swapped_interrupt(stack):
     CURRENT escalation card, and no run is created. And while the queue
     is PAUSED the mismatched item just WAITS — a queued decision honors
     the stop like every other item."""
-    _drain(stack.client)  # no concurrency item -> default 1
+
     a = _seed_draft(stack, "kindguard-a")
     _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
     _tick()
@@ -547,7 +612,6 @@ def test_kind_guard_prunes_a_stale_gate_decision_on_a_swapped_interrupt(stack):
 
 
 def test_concurrency_setting_allows_two(stack):
-    _drain(stack.client)
     try:
         stack.store_put(META_NS, "queue_concurrency", {"concurrency": 2})
         d = _seed_draft(stack, "conc-d")
@@ -594,7 +658,6 @@ def test_concurrency_setting_allows_two(stack):
 
 
 def test_pause_flag_blocks_dispatch_and_resume_starts_oldest(stack):
-    _drain(stack.client)
     a = _seed_draft(stack, "pause-a")
     b = _seed_draft(stack, "pause-b")
     _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
@@ -631,7 +694,6 @@ def test_pause_flag_blocks_dispatch_and_resume_starts_oldest(stack):
 
 
 def test_stale_queue_items_are_pruned(stack):
-    _drain(stack.client)
     # Concurrency raised for the test's duration: the manual start below puts
     # g IN PROGRESS — at the default concurrency of 1 that single active
     # issue would consume the only slot and the dispatch loop would break
@@ -678,7 +740,7 @@ def test_poll_loop_subprocess_dispatches(stack):
     """``python -m plan_approve_build.queue_worker`` as a subprocess (the
     compose service's command + env), with NO hand-ticking: the loop must
     dispatch the queued issue on its own within a few ticks."""
-    _drain(stack.client)
+
     tid = _seed_draft(stack, "poll-loop")
     _enqueue(stack.client, tid, "2026-01-01T00:00:01Z")
 
@@ -727,7 +789,7 @@ def test_poll_loop_respects_pause_flag(stack):
     dispatches NOTHING (items stay put, no prunes); clearing the flag lets
     the running loop pick the queue back up — oldest first, ordering
     untouched."""
-    _drain(stack.client)
+
     a = _seed_draft(stack, "poll-pause-a")
     b = _seed_draft(stack, "poll-pause-b")
     _enqueue(stack.client, a, "2026-01-01T00:00:01Z")

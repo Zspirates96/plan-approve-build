@@ -37,8 +37,10 @@ registry, mirror, output and signal items are swept best-effort.
 
 Boot the stack per ``tests/live/conftest.py`` (Postgres + the mock OpenCode
 server + ``aegra serve``). The pipeline MCP server is NOT part of the boot
-recipe — this module boots it itself (uvicorn in a thread on a free port,
-``StoreClient`` pointed at the live stack's store) and tears it down after.
+recipe — this module boots it itself once per module (uvicorn in a thread on
+a free port, ``StoreClient`` pointed at the live stack's store) and tears it
+down after the module. Each test still seeds and sweeps its own threads and
+store items.
 """
 
 from __future__ import annotations
@@ -256,8 +258,8 @@ def _run(calls):
     return asyncio.run(calls)
 
 
-@pytest.fixture
-def mcp_url(stack):
+@pytest.fixture(scope="module")
+def mcp_url():
     """The REAL pipeline MCP server (this checkout's code) on a free TCP port,
     its ``StoreClient`` pointed at the live stack — the store items it reads
     are the store's real ones, under the same user scoping the dashboard's

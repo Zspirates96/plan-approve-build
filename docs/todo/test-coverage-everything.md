@@ -32,24 +32,31 @@ suite's defining property: `uv run pytest` stays green server-free.
 | `tests/test_auto_model.py` | The `"auto"` model sentinel: in-use + availability probes, even-split fallback |
 | `tests/test_node_metadata.py` | Node metadata shape |
 | `tests/test_default_fixture.py` | Drift guard: `dashboard/lib/default-pipeline.json` vs the Python `DEFAULT_PIPELINE_CONFIG` |
-| `tests/test_dashboard_*.py` (7 files) | **Dashboard source pinning**: Python tests that read the dashboard's TypeScript source and assert expected patterns (attempt counts, auto-model selection, card styles, pipeline labels, output copy, notification sound, thread config resolution) — string-level guards, NOT behavior tests |
+| `tests/test_dashboard_*.py` (13 files) | **Dashboard source pinning**: Python tests that read the dashboard's TypeScript source and assert expected patterns (attempt counts, auto-model selection, card styles, pipeline labels, output copy, notification sound, thread config resolution, decision changes / status, escalation and PR-merge bypass, session-link tokens) — string-level guards, NOT behavior tests |
 | `tests/mock_opencode.py` | The harness: `httpx.MockTransport` interception (real client code runs), `MockOpenCode` / `MockGitHub` / `FakeStore` / `FakeRedis` / `SignalBus`, `mock_services()` |
 | `conftest.py` (root) | Pins the package under test to THIS checkout (hermetic imports) |
 
 ### Live suite (`tests/live/`, opt-in gate — `PAB_LIVE=1` + booted endpoints)
 
-~48 modules over the REAL stack: real Aegra server + real Postgres
-checkpointer + real HTTP clients, with the OpenCode server faked by
-`tests/live/mock_opencode_server.py` (the unit suite's handler wrapped in real
-HTTP). Dashboard modules drive a real browser via `playwright.sync_api`
-(they FAIL loudly, never skip, when the gate is open but the dashboard is
-down). Modules cover: draft/start, queue pages, gate reject + destination,
-pr-gate release, thread mirror, branch self-heal (real git), CLI reject
-target, MCP one-shot guard, shell output, attention sound, mobile/viewport
-checks, the platform-kill watchdog (optional kill stack), and more. Every
-test carries a 5-minute timeout; the boot recipe lives in
-`tests/live/conftest.py`'s docstring. `tests/test_resume.py` is the smaller
-server-gated integration file (skips when `LANGGRAPH_URL` is unreachable).
+60 modules / 320 collected tests (2027-01-01) over the REAL stack: real
+Aegra server + real Postgres checkpointer + real HTTP clients, with the
+OpenCode server faked by `tests/live/mock_opencode_server.py` (the unit
+suite's handler wrapped in real HTTP). Most dashboard modules drive a real
+browser via `playwright.sync_api`; two HTTP-only dashboard modules validate
+the same routes without importing Playwright (plus two tie-break tests
+inside the queue-page module). Three local probes (real-git
+self-heal, runtime MCP injection, and the Compose contract) need only
+`PAB_LIVE=1`, not the shared stack. Shared-stack dashboard modules FAIL
+loudly when the gate is open but the dashboard is down. Modules cover draft /
+start, the consolidated Issues queue, gate reject + destination, pr-gate
+release, thread mirror, CLI reject target, MCP guard / info tools, shell
+output, attention sound, mobile / viewport checks, the platform-kill
+watchdog (optional kill stack), and more. Every test carries a 5-minute
+timeout. The documented fast tier excludes `slow_window` and `watchdog`
+markers; the full tier remains available for final validation. The boot
+recipe lives in `tests/live/conftest.py`'s docstring.
+`tests/test_resume.py` is the smaller server-gated integration file (skips
+when `LANGGRAPH_URL` is unreachable).
 
 ### What does NOT exist
 

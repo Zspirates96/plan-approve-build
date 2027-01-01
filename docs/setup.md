@@ -33,7 +33,9 @@ lockfile, so what you test locally is what ships.
   `langgraph` (the graph library Aegra runs), `langgraph-sdk` (the client the
   CLI and the dashboard use — Aegra is SDK-compatible), `mcp` (the pipeline MCP
   server), `langchain` / `langchain-anthropic` (top-level; everything else is
-  pinned transitively in `uv.lock`)
+  pinned transitively in `uv.lock`). The optional `live` extra adds Playwright
+  for browser-backed live tests; install it with `uv sync --extra live` (or run
+  pytest with `--extra live`).
 - **Python**: `requires-python = ">=3.12"` — local dev uses 3.13 (pinned in
   `.python-version`; the machine default is a free-threaded 3.14 build, which
   was avoided for wheel compatibility). The lower bound matches the
@@ -596,23 +598,23 @@ run:
 Stand up the minimal server for them: `uv run aegra dev` (§4), then
 `uv run pytest tests/test_resume.py`.
 
-**`tests/live/`** — the full live suite (~49 modules): the real stack over
-real HTTP, with the OpenCode server itself faked by
-`tests/live/mock_opencode_server.py` (the unit suite's `MockOpenCode` handler
-wrapped in real HTTP), plus Playwright-driven dashboard modules. ONE module
-is the exception: `test_runtime_mcp_injection_live.py` boots the locally
-installed `opencode serve` binary and a real pipeline MCP app over its own
-ephemeral state (needs only the local OpenCode + codegraph binaries — it
-proves the runtime MCP injection end-to-end: connected statuses, the
-replacement converging, no duplicate entries, the incident-shape gate +
-`/connect` revival lever, and the LOCATION scoping — injection lands in the
-sessions' worktree location while the server's default stays clean). The gate:
-`PAB_LIVE=1` + both endpoints healthy (`PAB_LIVE_STACK_URL` default
-`http://127.0.0.1:2097`, `PAB_LIVE_MOCK_URL` default `http://127.0.0.1:4100`);
-without it every test here SKIPS. The dashboard modules do NOT skip when the
-gate is open — they fail loudly unless the dashboard dev server is booted
-(`PAB_DASHBOARD_URL` default `http://localhost:3123`, `PAB_DASHBOARD_PASSWORD`
-required). Every live test carries a 5-minute timeout.
+**`tests/live/`** — the full live suite (60 modules / 320 collected tests as
+of 2027-01-01): the real stack over real HTTP, with the OpenCode server itself
+faked by `tests/live/mock_opencode_server.py` (the unit suite's `MockOpenCode`
+handler wrapped in real HTTP), plus Playwright-driven dashboard modules.
+Three modules are local probes and need only `PAB_LIVE=1`, not the shared
+stack: `test_runtime_mcp_injection_live.py` (local OpenCode + CodeGraph),
+`test_branch_self_heal_realgit.py` (local git), and
+`test_playwright_compose_contract.py` (local Docker Compose configuration; it
+skips cleanly when the Docker CLI is unavailable).
+
+The shared-stack gate is `PAB_LIVE=1` plus healthy endpoints
+(`PAB_LIVE_STACK_URL` default `http://127.0.0.1:2097`,
+`PAB_LIVE_MOCK_URL` default `http://127.0.0.1:4100`). Dashboard-backed and
+API-only dashboard tests fail loudly when the gate is open but the dashboard
+is not reachable (`PAB_DASHBOARD_URL` default `http://localhost:3123`,
+`PAB_DASHBOARD_PASSWORD` required). Every live test carries a 5-minute
+timeout.
 
 **The boot recipe lives in [`tests/live/conftest.py`](../tests/live/conftest.py)'s
 module docstring** — it is the authoritative, step-by-step version. In short
@@ -620,35 +622,41 @@ module docstring** — it is the authoritative, step-by-step version. In short
 belong to the dev stack; never point these tests at it):
 
 1. An isolated PostgreSQL (`pgvector/pgvector:pg18` on host port 5433, db
-   `pab_it`).
+   `pab_it`) and an isolated Redis for signal wake-ups (host port 6381).
 2. The mock OpenCode server: `uv run python tests/live/mock_opencode_server.py
-   --port 4100 --stack-url http://127.0.0.1:2097` (the `--stack-url` points it
-   at the stack's store, where the MCP signal bus lives — WITHOUT it every
-   agent stage waits for a report that never arrives).
+   --port 4100 --stack-url http://127.0.0.1:2097 --redis-url
+   redis://localhost:6381/0`. `--stack-url` is required for the MCP signal
+   bus; `--redis-url` only replaces the ~2-second store poll with an event
+   wake-up. Keep `REDIS_BROKER_ENABLED=false` unless a test deliberately
+   exercises broker behavior.
 3. The Aegra server from THIS checkout on port 2097 (fresh database:
    `uv run aegra db upgrade` then `uv run aegra serve --port 2097`, with the
-   `POSTGRES_*` / `AUTH_TYPE=noop` / `REDIS_BROKER_ENABLED=false` env from the
-   docstring).
-4. The dashboard from THIS checkout pointed at step 3's stack (port 3123;
-   `npm install` first if `node_modules` is missing); wait for `/login` to
-   answer before running pytest.
+   `POSTGRES_*` / `AUTH_TYPE=noop` / `REDIS_URL` / `REDIS_BROKER_ENABLED=false`
+   env from the docstring).
+4. The dashboard from THIS checkout pointed at step 3's stack (port 3123).
+   Prefer `npm install`, `npm run build`, then
+   `node .next/standalone/server.js`; `npm run dev -- --port 3123` remains a
+   fallback. Wait for `/login` to answer before running pytest.
 5. OPTIONAL — the kill-capable stack for `test_watchdog_platform_kill` (its
    own database, a low `BG_JOB_TIMEOUT_SECS`, a hang-mode mock, and its own
    Redis; gated by `PAB_LIVE_KILL_STACK_URL` + `PAB_LIVE_KILL_MOCK_URL`).
 
-Then run with the gate open:
+Then run with the gate open. The fast tier excludes the deliberate real-time
+window tests and the optional platform-kill watchdog:
 
 ```powershell
 $env:PAB_LIVE="1";
 $env:PAB_DASHBOARD_URL="http://localhost:3123";
 $env:PAB_DASHBOARD_PASSWORD="<pw>";
-uv run pytest tests/live -q
+uv run --extra live pytest tests/live -m "not slow_window and not watchdog" -q
+# Full validation:
+uv run --extra live pytest tests/live -q
 ```
 
-The dashboard live tests need Playwright's browser: `uv run playwright
-install chromium` (the `playwright` Python package is pulled in by the live
-suite's requirements — a missing install is a setup error, never a silent
-skip).
+Playwright is an optional live dependency. Install its browser once with
+`uv run --extra live playwright install chromium`. HTTP-only dashboard tests
+do not import Playwright; browser-backed tests fail loudly when the extra or
+Chromium is missing.
 
 ## 7. Server roles: dev / testing / production
 

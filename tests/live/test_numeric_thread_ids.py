@@ -127,7 +127,7 @@ def test_allocation_sequence_persists_the_counter(stack):
             _drop(stack, tid)
 
 
-def test_stale_counter_skips_existing_threads(stack):
+def test_cli_stale_counter_skips_existing_threads(stack):
     """The restart/redeploy safety net: the counter says 1 but threads "1"
     and "2" exist (the counter was lost/reset while threads remained) — the
     allocator increments past the occupied numbers and returns 3."""

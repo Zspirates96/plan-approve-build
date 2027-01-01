@@ -28,10 +28,11 @@ What only this proves:
 Boot the stack per ``tests/live/conftest.py`` (Postgres + Aegra + the mock
 OpenCode server — the ``stack`` fixture resets it; the dashboard is not used
 by this module). The pipeline MCP server is NOT part of the boot recipe —
-this module boots it itself (uvicorn in a thread on a free port, ``StoreClient``
-pointed at the live stack's store) and tears it down after. Threads created
-here are deleted in teardown; the registry and signal items are swept
-best-effort.
+this module boots it itself once per module (uvicorn in a thread on a free
+port, ``StoreClient`` pointed at the live stack's store) and tears it down
+after the module. The server is stateless with respect to the shared store;
+each test still creates fresh thread/session state and sweeps registry,
+signal, marker, and thread items in teardown.
 """
 
 from __future__ import annotations
@@ -183,8 +184,8 @@ def _run(calls):
     return asyncio.run(calls)
 
 
-@pytest.fixture
-def mcp_url(stack):
+@pytest.fixture(scope="module")
+def mcp_url():
     """The REAL pipeline MCP server (this checkout's code) on a free TCP port,
     its ``StoreClient`` pointed at the live stack — the registry/signal items
     it reads and writes are the store's real ones, under the same user

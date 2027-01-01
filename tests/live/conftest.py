@@ -9,7 +9,7 @@ issue's requirements. Only the OpenCode server itself is faked — by
 ``MockOpenCode`` handler wrapped in real HTTP.
 
 The dashboard modules are NOT skippable when the live gate is open: they
-FAIL loudly unless the dashboard dev server is booted (step 4) — a missing
+FAIL loudly unless the dashboard server is booted (step 5) — a missing
 dashboard is a setup error, never a silent skip.
 
 Boot the stack (from the repo root; see each command's note). The live
@@ -22,20 +22,24 @@ belong to the dev stack; never point these tests at it:
          -e POSTGRES_PASSWORD=pab_it -e POSTGRES_DB=pab_it \
          -p 5433:5432 pgvector/pgvector:pg18
 
-2. The mock OpenCode server — ``--stack-url`` points it at the stack's store,
+2. An isolated Redis for the fast signal wake-up (broker jobs remain off)::
+
+       docker run -d --name pab-it-redis -p 6381:6379 redis:7-alpine
+
+3. The mock OpenCode server — ``--stack-url`` points it at the stack's store,
    where the MCP signal bus lives (agent stages report through it; WITHOUT
    it every agent stage waits for a report that never arrives — the fallback
-   cap is ~100 minutes and the test just looks hung). The flag also reads
-   ``$PAB_LIVE_STACK_URL``; keep both on the SAME stack::
+   cap is the 2-hour ``DEFAULT_AGENT_TIMEOUT_SECS`` and the test just looks hung). ``--redis-url`` adds only
+   the bus wake-up, so the recommended command is::
 
-       uv run python tests/live/mock_opencode_server.py --port 4100 --stack-url http://127.0.0.1:2097
+       uv run python tests/live/mock_opencode_server.py --port 4100 --stack-url http://127.0.0.1:2097 --redis-url redis://localhost:6381/0
 
-3. The Aegra server from THIS checkout (fresh database)::
+4. The Aegra server from THIS checkout (fresh database)::
 
        $env:POSTGRES_USER="pab_it"; $env:POSTGRES_PASSWORD="pab_it";
        $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433";
        $env:POSTGRES_DB="pab_it"; $env:AUTH_TYPE="noop"; $env:PORT="2097";
-       $env:REDIS_BROKER_ENABLED="false";
+       $env:REDIS_URL="redis://localhost:6381/0"; $env:REDIS_BROKER_ENABLED="false";
        # The backend FAILS LOUDLY at provisioning without BOTH (every
        # agent-stage test would escalate): opencode/mcp_config.py names the
        # missing one before any PUT. The mock-based stack never DIALS the
@@ -48,18 +52,22 @@ belong to the dev stack; never point these tests at it:
        uv run aegra db upgrade
        uv run aegra serve --port 2097
 
-4. The dashboard from THIS checkout, pointed at the step-3 stack (the
+5. The dashboard from THIS checkout, pointed at the step-4 stack (the
    browser/API modules need it — they FAIL, not skip, without it). First
    ``npm install`` in ``dashboard/`` if node_modules is missing::
 
        cd dashboard
        $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
-       npm run dev -- --port 3123
+       npm run build
+       $env:PORT="3123"; node .next/standalone/server.js
 
-   Wait for ``http://localhost:3123/login`` to answer 200 before running
-   pytest — Next dev compiles a page on its FIRST hit.
+   If the standalone server's asset layout is incomplete on a machine, the
+   development fallback is ``npm run dev -- --port 3123``. Either way, wait
+   for ``http://localhost:3123/login`` to answer 200 before running pytest.
+   The production build is preferred: Next dev compiles each route on its
+   first hit.
 
-5. OPTIONAL — the kill-capable stack for the platform-kill watchdog test
+6. OPTIONAL — the kill-capable stack for the platform-kill watchdog test
    (``test_watchdog_platform_kill``): its OWN database (the store's seeds must
    not collide with the main stack's), a LOW job-timeout cap, and a HANG-MODE
    mock (the signal bus OFF — agent stages wait for reports that never arrive,
@@ -74,7 +82,7 @@ belong to the dev stack; never point these tests at it:
       REDIS worker executor (the local asyncio executor has no cap; without
       the broker a "kill stack" never kills):
         docker run -d --name pab-it-redis-kill -p 6380:6379 redis:7-alpine
-   d. The kill-capable Aegra (step 3's recipe + the broker + the low cap +
+   d. The kill-capable Aegra (step 4's recipe + the broker + the low cap +
       the new DB):
         $env:POSTGRES_USER="pab_it"; $env:POSTGRES_PASSWORD="pab_it";
         $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433";
@@ -97,11 +105,17 @@ Then run the suite with the gate open::
     $env:PAB_LIVE="1";
     $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 
-Without ``PAB_LIVE=1`` (and both endpoints healthy) every test here
-SKIPS — the unit suite stays server-free by design, exactly like
-``tests/test_resume.py``'s server gate. With the gate open every test must
+Use this faster iteration command when the fixed-window and watchdog coverage
+is not needed::
+
+    uv run --extra live pytest tests/live -m "not slow_window and not watchdog" -q
+
+Without ``PAB_LIVE=1`` every test here SKIPS — the unit suite stays
+server-free by design. Shared-stack tests additionally require both endpoints
+to be healthy; ``local`` probes need the environment switch but not the shared
+stack. With the gate open every test must
 complete within 5 minutes or the run fails (pytest-timeout): on POSIX the
 test fails and the run continues; Windows has no SIGALRM, so the thread
 method dumps every thread stack and TERMINATES THE PROCESS — a hang aborts
@@ -115,6 +129,7 @@ without it).
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 import httpx
@@ -148,51 +163,62 @@ LIVE_TEST_TIMEOUT_SECS = 300
 
 
 def pytest_collection_modifyitems(config, items):
-    """The unit-suite exclusion gate + the 5-minute cap.
+    """Apply the live opt-in gate, classification markers, and timeout cap.
 
-    A ``pytestmark`` in THIS file would do nothing (pytest only honours it in
-    test modules), so both are collection hooks: unless the gate is open
-    (PAB_LIVE=1 + both endpoints healthy), every test under tests/live/ is
-    marked skip — ``uv run pytest`` stays server-free and green by design,
-    exactly like tests/test_resume.py's server gate. Every live item ALSO
-    carries the pytest-timeout marker, so a hung test fails the run within
-    5 minutes instead of freezing it."""
+    ``local`` probes need only ``PAB_LIVE=1``; every other live test is
+    classified as shared-stack and additionally requires both endpoints to be
+    healthy. This keeps standalone git/Docker/tooling probes from being hidden
+    by an unrelated shared-stack outage.
+    """
     gate_open = _gate_open()
+    live_enabled = os.environ.get("PAB_LIVE") == "1"
     timeout = pytest.mark.timeout(LIVE_TEST_TIMEOUT_SECS)
-    skip = pytest.mark.skip(reason=SKIP_REASON)
+    stack_skip = pytest.mark.skip(reason=SKIP_REASON)
+    local_skip = pytest.mark.skip(
+        reason="PAB_LIVE=1 required for standalone live probes "
+        "(see tests/live/conftest.py)"
+    )
     for item in items:
         if str(item.path.parent) != LIVE_DIR:
             continue
         item.add_marker(timeout)
+        if item.get_closest_marker("local") is not None:
+            if not live_enabled:
+                item.add_marker(local_skip)
+            continue
+        item.add_marker(pytest.mark.stack)
         if not gate_open:
-            item.add_marker(skip)
+            item.add_marker(stack_skip)
 
 
-def dashboard_gate(url: str, password: str):
-    """The dashboard modules' setup gate — FAILS loudly, never skips.
-
-    Policy (module docstring): with the live gate open the dashboard tests
-    MUST run, so a missing dashboard dev server, a missing password, or a
-    missing playwright package is a SETUP ERROR — ``pytest.fail``, never
-    ``pytest.skip``. Returns the ``playwright.sync_api`` module for the
-    browser fixtures; the API-only modules ignore the return value.
-    """
+def _playwright_module():
+    """Import Playwright only for browser-backed live tests."""
     try:
         import playwright.sync_api as pw
     except ImportError:
         pytest.fail(
-            "playwright is required for the dashboard live tests — install "
-            "it and the browser (`uv run playwright install chromium`); see "
-            "tests/live/conftest.py",
+            "playwright is required for browser-backed dashboard live tests — "
+            "run with the live extra (`uv run --extra live pytest tests/live`) "
+            "and install Chromium (`uv run --extra live playwright install "
+            "chromium`); see tests/live/conftest.py",
             pytrace=False,
         )
+    return pw
+
+
+def dashboard_gate(url: str, password: str, *, browser: bool = True):
+    """Validate dashboard reachability and password; optionally require Playwright.
+
+    API-only modules pass ``browser=False`` so they never import Playwright.
+    Browser-backed modules keep the default and receive its sync API module.
+    """
     try:
         reachable = httpx.get(f"{url}/login", timeout=5).status_code == 200
     except Exception:  # noqa: BLE001 — any failure == not up
         reachable = False
     if not reachable:
         pytest.fail(
-            f"dashboard not reachable at {url} — boot it per step 4 of "
+            f"dashboard not reachable at {url} — boot it per step 5 of "
             "tests/live/conftest.py (AEGRA_URL at the live stack, port 3123) "
             "and wait for /login to answer before re-running",
             pytrace=False,
@@ -200,11 +226,84 @@ def dashboard_gate(url: str, password: str):
     if not password:
         pytest.fail(
             "PAB_DASHBOARD_PASSWORD not set — export it (matching the "
-            "dashboard's DASHBOARD_PASSWORD) per step 4 of "
+            "dashboard's DASHBOARD_PASSWORD) per step 5 of "
             "tests/live/conftest.py",
             pytrace=False,
         )
-    return pw
+    return _playwright_module() if browser else None
+
+
+class _DashboardPageSession:
+    """One session browser with an isolated context per module fixture.
+
+    The context (and therefore its cookies, localStorage and sessionStorage)
+    remains module-local. Safe static routes are warmed once so a Next dev
+    fallback does not charge their first compile to a shortened real-time test.
+    """
+
+    def __init__(self, browser):
+        self._browser = browser
+        self._warmed = False
+
+    @contextlib.contextmanager
+    def open_page(
+        self,
+        url: str,
+        password: str,
+        *,
+        viewport: tuple[int, int] = (1280, 800),
+        default_timeout: int = 15_000,
+        configure_context=None,
+    ):
+        dashboard_gate(url, password, browser=False)
+        context = self._browser.new_context(
+            viewport={"width": viewport[0], "height": viewport[1]}
+        )
+        try:
+            if configure_context is not None:
+                configure_context(context)
+            page = context.new_page()
+            page.set_default_timeout(default_timeout)
+            page.goto(f"{url}/login")
+            page.fill("#password", password)
+            page.click('button[type=submit]')
+            try:
+                page.wait_for_url("**/issues", timeout=20_000)
+            except Exception as exc:  # noqa: BLE001
+                pytest.fail(f"dashboard login failed at {url}: {exc}")
+
+            if not self._warmed:
+                for path in ("/issues/new", "/pipeline", "/settings"):
+                    page.goto(f"{url}{path}")
+                    page.wait_for_load_state("domcontentloaded", timeout=20_000)
+                self._warmed = True
+                page.goto(f"{url}/issues")
+                page.wait_for_load_state("domcontentloaded", timeout=20_000)
+            yield page
+        finally:
+            context.close()
+
+
+@pytest.fixture(scope="session")
+def _dashboard_browser():
+    pw = _playwright_module()
+    driver = pw.sync_playwright().start()
+    try:
+        browser = driver.chromium.launch(headless=True)
+    except BaseException:
+        driver.stop()
+        raise
+    try:
+        yield browser
+    finally:
+        browser.close()
+        driver.stop()
+
+
+@pytest.fixture(scope="session")
+def dashboard_pages(_dashboard_browser):
+    """Factory for isolated, logged-in dashboard pages."""
+    return _DashboardPageSession(_dashboard_browser)
 
 
 # The mock workspace: the same fake paths the unit suite uses, so the
@@ -388,13 +487,14 @@ def _client():
         yield client
 
 
-@pytest.fixture
-def stack(_client):
-    """A clean slate per test: mock reset + the server registry seeded to
-    point every role at the mock server (the unit suite's mock_services
-    shape, over real HTTP) + the agent-stage wait cap lowered so a missing
-    signal escalates instead of hanging."""
-    _client.post(f"{MOCK_URL}/_mock/reset")
+@pytest.fixture(scope="session")
+def _stack_invariants(_client):
+    """Session-wide live-stack invariants.
+
+    The server registry and agent-timeout cap are infrastructure for every
+    module, not per-test state. Seed them once; modules that temporarily
+    replace an entry restore it rather than deleting the shared invariant.
+    """
     s = Stack(_client)
     for role in ("dev", "test", "production"):
         s.store_put(
@@ -406,3 +506,11 @@ def stack(_client):
         ["pipeline", "meta"], "agent_timeout", {"seconds": LIVE_DEFAULT_TIMEOUT_SECS}
     )
     yield s
+
+
+@pytest.fixture
+def stack(_client, _stack_invariants):
+    """Reset only mutable mock scripting per test; the shared server and
+    timeout invariants are seeded once by ``_stack_invariants``."""
+    _client.post(f"{MOCK_URL}/_mock/reset")
+    yield Stack(_client)

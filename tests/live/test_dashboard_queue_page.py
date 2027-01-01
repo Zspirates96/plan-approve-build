@@ -15,8 +15,9 @@ running from the checkout under test:
 - the page is usable at a ~360 px viewport (no horizontal page scroll —
   dashboard/AGENTS.md's mobile rule);
 - the batched ``GET /api/queue`` contract: FIFO ranks with joined display
-  fields, the paused/concurrency settings, derived filter options, and
-  ``missing`` rows for queue items whose thread was deleted;
+  fields, the paused/concurrency settings, derived filter options,
+  ``missing`` rows for queue items whose thread was deleted, and the numeric
+  / lexicographic id tie-break at an identical ``enqueued_at``;
 - the consolidated page's queue MANAGEMENT actions against the real store: per-row
   Unqueue (queued -> draft, item gone), bulk Unqueue via the per-row
   checkboxes + the selection bar (one click — unqueue is reversible),
@@ -54,16 +55,16 @@ consolidated /issues page), pointed at the SAME stack::
     $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
     npm run dev -- --port 3123
 
-One-time browser install (the test needs the ``playwright`` package, which is
-deliberately NOT a project dependency)::
+One-time browser install (Playwright is an optional
+live-suite dependency)::
 
-    uv run --with playwright playwright install chromium
+    uv run --extra live playwright install chromium
 
 Run with the live gate open::
 
     $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
-    uv run --with playwright pytest tests/live -q
+    uv run --extra live pytest tests/live -q
 
 Use ``localhost`` (not 127.0.0.1) for the dashboard URL against ``next dev``:
 Next 16 blocks cross-origin dev resources, so 127.0.0.1 breaks the page's
@@ -85,6 +86,8 @@ import pytest
 
 from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
 
+pytestmark = pytest.mark.browser
+
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
@@ -99,6 +102,9 @@ ALPHA_REPO = "it-qp-alpha"
 BETA_REPO = "it-qp-beta"
 ALPHA_AT = "2026-01-01T00:00:01Z"
 BETA_AT = "2026-01-01T00:00:02Z"
+# A fixed old timestamp makes the merged tie-break tests depend only on the
+# shared queue comparator's id rule.
+TIEBREAK_AT = "2026-01-01T00:00:00Z"
 
 
 def _waiting_row(tid: str) -> str:
@@ -167,31 +173,31 @@ def seeded(_client: httpx.Client) -> dict:
 
 
 @pytest.fixture(scope="module")
-def page(seeded):
-    """One logged-in browser page for the module. The shared gate FAILS
-    (never skips) when the dashboard setup is missing — see the conftest
-    docstring, boot step 4."""
-    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+def api(_client: httpx.Client) -> httpx.Client:
+    """HTTP-only client for the route-level queue comparator contract.
 
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    page = ctx.new_page()
-    page.set_default_timeout(15_000)
-    # Log in through the real login form (the proxy gates every other route).
-    page.goto(f"{DASHBOARD_URL}/login")
-    page.fill("#password", DASHBOARD_PASSWORD)
-    page.click('button[type=submit]')
-    try:
-        page.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield page
-    ctx.close()
-    browser.close()
-    driver.stop()
+    The comparator runs in the Next route handler, so these checks do not need
+    a browser context. They use the same no-Playwright dashboard gate as the
+    dedicated API live modules.
+    """
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD, browser=False)
+    r = _client.post(
+        f"{DASHBOARD_URL}/api/login", json={"password": DASHBOARD_PASSWORD}
+    )
+    assert r.status_code == 200, f"dashboard login failed: {r.status_code} {r.text[:200]}"
+    return _client
+
+
+@pytest.fixture(scope="module")
+def page(seeded, dashboard_pages):
+    """Use the session browser with a module-isolated, logged-in context."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=15000,
+    ) as page:
+        yield page
 
 
 def _goto_queue(page) -> None:
@@ -349,6 +355,50 @@ def _seed_queued(client: httpx.Client, title: str, repo: str, enqueued_at: str) 
     return tid
 
 
+def _seed_explicit_queued(client: httpx.Client, tid: str) -> None:
+    """Seed one explicitly numbered / named queued thread for comparator tests."""
+    try:
+        client.delete(f"{STACK}/threads/{tid}")
+    except Exception:  # noqa: BLE001 - pre-clean is best effort
+        pass
+    r = client.post(
+        f"{STACK}/threads",
+        json={
+            "threadId": tid,
+            "metadata": {"graph": "pipeline", "graph_id": "pipeline"},
+            "ifExists": "raise",
+        },
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    s = client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={
+            "values": {
+                "title": f"IT tie-break {tid}",
+                "issue": "Seeded.",
+                "repo": "demo",
+                "status": "queued",
+            }
+        },
+    )
+    assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+    q = client.put(
+        f"{STACK}/store/items",
+        json={
+            "namespace": QUEUE_NS,
+            "key": tid,
+            "value": {"enqueued_at": TIEBREAK_AT},
+        },
+    )
+    assert q.status_code < 300, f"queue item write failed: {q.status_code} {q.text}"
+
+
+def _queue_ranks(client: httpx.Client) -> dict[str, int]:
+    r = client.get(f"{DASHBOARD_URL}/api/queue", timeout=60)
+    assert r.status_code == 200, f"/api/queue failed: {r.status_code} {r.text[:300]}"
+    return {row["thread_id"]: row["position"] for row in r.json().get("items", [])}
+
+
 def _queue_keys(client: httpx.Client) -> set[str]:
     r = client.post(
         f"{STACK}/store/items/search",
@@ -461,6 +511,58 @@ def test_api_queue_snapshot_contract(page, seeded):
     # earlier live modules may have added their own rows).
     assert ALPHA_REPO in data["repos"]
     assert BETA_REPO in data["repos"]
+
+
+@pytest.mark.api
+def test_identical_enqueue_time_numeric_ids_rank_numerically(api: httpx.Client) -> None:
+    """The route's numeric tie-break: on one ``enqueued_at``, "9" precedes
+    "10" instead of winning the lexicographic string comparison.
+
+    The ranks are RELATIVE: this module's later tests depend on the seeded
+    alpha/beta rows staying in the queue, so (unlike the standalone module
+    this was merged from) the tie-break tests must not clear the namespace —
+    the shared timestamps sort these two items as a block, and only their
+    INTERNAL order pins the comparator.
+    """
+    ids = ["9", "10"]
+    for tid in ids:
+        _seed_explicit_queued(api, tid)
+    try:
+        ranks = _queue_ranks(api)
+        assert "9" in ranks and "10" in ranks, ranks
+        assert ranks["9"] < ranks["10"], ranks
+    finally:
+        for tid in ids:
+            api.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": QUEUE_NS, "key": tid},
+            )
+            _drop_thread(api, tid)
+
+
+@pytest.mark.api
+def test_identical_enqueue_time_non_numeric_ids_keep_lexicographic_rank(
+    api: httpx.Client,
+) -> None:
+    """The fallback branch: non-numeric ids with one timestamp remain
+    lexicographic ("alpha" before "beta"). Relative ranks — see the numeric
+    test's docstring for why this module keeps the shared queue intact."""
+    ids = ["alpha", "beta"]
+    for tid in ids:
+        _seed_explicit_queued(api, tid)
+    try:
+        ranks = _queue_ranks(api)
+        assert "alpha" in ranks and "beta" in ranks, ranks
+        assert ranks["alpha"] < ranks["beta"], ranks
+    finally:
+        for tid in ids:
+            api.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": QUEUE_NS, "key": tid},
+            )
+            _drop_thread(api, tid)
 
 
 def test_api_queue_malformed_order_is_not_a_rank(page, _client):
