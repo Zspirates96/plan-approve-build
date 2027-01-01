@@ -43,16 +43,18 @@ provisioning by :func:`normalize_branch_selections`, so ALWAYS non-empty),
 created once (by the first dev stage to run) and reused.
 
 Provisioning owns the agent TOOLCHAIN too: :func:`ensure_worktree` injects
-the ``pipeline`` + ``codegraph`` MCP entries into the server it provisions on
-(:mod:`plan_approve_build.opencode.mcp_config` — behind a READINESS GATE: a
-registered-but-not-CONNECTED bus fails the node there loudly with the
-diagnosis (:class:`~plan_approve_build.opencode.mcp_config.McpBusUnavailable`)
-instead of burning its signal timeout; the pipeline entry's bearer is
-resolved from the backend's ``MCP_AUTH_TOKEN``) and indexes the fresh
-worktree with CodeGraph (best effort). Injection re-asserts at the pre-creation
-point of every fresh agent session too (:func:`run_stage_agent`). Only the dev
-+ test roles are injected — the production/deploy role runs shell-only
-sessions (``run_stage_shell``: no agent, nothing to report).
+the ``pipeline`` + ``codegraph`` + ``playwright`` MCP entries into the server
+it provisions on (:mod:`plan_approve_build.opencode.mcp_config` — behind a
+READINESS GATE for the pipeline entry: a registered-but-not-CONNECTED bus
+fails the node there loudly with the diagnosis
+(:class:`~plan_approve_build.opencode.mcp_config.McpBusUnavailable`) instead
+of burning its signal timeout; the pipeline entry's bearer is resolved from
+the backend's ``MCP_AUTH_TOKEN``; the playwright entry is best effort — warn
++ proceed) and indexes the fresh worktree with CodeGraph (best effort).
+Injection re-asserts at the pre-creation point of every fresh agent session
+too (:func:`run_stage_agent`). Only the dev + test roles are injected — the
+production/deploy role runs shell-only sessions (``run_stage_shell``: no
+agent, nothing to report).
 
 Hard failures are caught by :func:`work_node` and converted into escalation
 state (``stage_error`` + escalation context, tagged with an ``error_class``:
