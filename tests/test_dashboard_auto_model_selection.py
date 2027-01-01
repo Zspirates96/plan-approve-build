@@ -25,7 +25,9 @@ the other dashboard changes are protected (see
 - create page + thread page: no ``default_model`` store reads remain (the
   store default is dead — D3);
 - thread page: the degraded-load warning banner, dismissal store, and
-  active-session re-check proxy are gone;
+  active-session re-check proxy are gone — while the thread page's delete
+  still sweeps the legacy ``pipeline/model_warnings`` items, and the two
+  deleted modules (the dismissal helper + the proxy route) stay deleted;
 - ``node-drawer.tsx``: the per-node model field's datalist offers the
   "auto" sentinel and the hint explains it (the system picks from the
   Settings priority list).
@@ -219,6 +221,41 @@ def test_issues_page_delete_sweeps_legacy_model_warning_dismissals() -> None:
         assert re.search(
             rf'\[\s*"pipeline",\s*"{namespace}"\s*\]', segment
         ), namespace
+
+
+def test_thread_page_delete_sweeps_legacy_model_warning_dismissals() -> None:
+    """The thread page's OWN delete flow (``deleteIssue``) keeps retiring
+    legacy ``pipeline/model_warnings`` items — older threads may still carry
+    dismissal records and nothing reads the namespace any more, so the two
+    delete paths are the only places they ever die. The /issues page's sweep
+    is pinned above; this is the thread page's own copy of the contract
+    (the sweep moved from the deleted ``MODEL_WARNING_NS`` constant to the
+    literal — the absence pins above keep the constant away, this one keeps
+    the sweep itself alive)."""
+    page = _THREAD_PAGE.read_text(encoding="utf-8")
+    start = page.index("async function deleteIssue")
+    end = page.index("const values = state?.values ?? {}", start)
+    segment = page[start:end]
+    assert re.search(
+        r'\[\s*"pipeline",\s*"model_warnings"\s*\]', segment
+    ), segment
+    # The existing per-thread sweeps stay in the same function.
+    for namespace in ("SESSIONS_NS", "OUTPUTS_NS", "NODES_NS", "EVENTS_NS"):
+        assert f"removeSideItems({namespace})" in segment, namespace
+
+
+def test_the_warning_machinery_modules_stay_deleted() -> None:
+    """The dismissal helper (``lib/model-warning.ts``) and the active-sessions
+    re-check proxy (``app/api/servers/active-sessions/route.ts``) were deleted
+    with the banner. Neither file may come back: the absence pins above keep
+    the thread page's callers away, and these keep the modules themselves
+    dead (the repo's leftover sweep treats both names as removed)."""
+    assert not (_DASHBOARD / "lib" / "model-warning.ts").exists(), (
+        "lib/model-warning.ts must stay deleted with the banner"
+    )
+    assert not (
+        _DASHBOARD / "app" / "api" / "servers" / "active-sessions" / "route.ts"
+    ).exists(), "the active-sessions re-check proxy must stay deleted"
 
 
 def test_thread_page_model_metadata_merges_live_tracking() -> None:
