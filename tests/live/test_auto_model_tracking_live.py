@@ -27,7 +27,7 @@ from datetime import datetime
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK, dashboard_gate
+from tests.live.conftest import STACK_URL as STACK
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -107,30 +107,25 @@ def _create_thread(client: httpx.Client) -> str:
 
 
 @pytest.fixture(scope="module")
-def page():
-    """One logged-in browser page for the module. FAILS (never skips) without
-    Playwright, the dashboard password, or a reachable dashboard."""
-    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
-    import playwright.sync_api as pw
+def page(dashboard_pages):
+    """One logged-in browser page for the module, taken from the SHARED
+    session browser (conftest's ``dashboard_pages``). FAILS (never skips)
+    without Playwright, the dashboard password, or a reachable dashboard —
+    the shared session's own gate.
 
-    driver = pw.sync_playwright().start()
-    browser = driver.chromium.launch(headless=True)
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    pg = ctx.new_page()
-    pg.set_default_timeout(20_000)
-    pg.goto(f"{DASHBOARD_URL}/login")
-    pg.fill("#password", DASHBOARD_PASSWORD)
-    pg.click("button[type=submit]")
-    try:
-        pg.wait_for_url("**/issues", timeout=20_000)
-    except Exception as exc:  # noqa: BLE001
-        browser.close()
-        driver.stop()
-        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
-    yield pg
-    ctx.close()
-    browser.close()
-    driver.stop()
+    This module must NOT start its own ``sync_playwright()`` driver: once any
+    earlier browser module has the session driver alive, its greenlet bridge
+    keeps an asyncio loop running on the main thread, and a second synchronous
+    driver raises "Playwright Sync API inside the asyncio loop". Sharing the
+    session browser (module-isolated context, same as every other dashboard
+    live module) is the pattern the live conftest standardized on."""
+    with dashboard_pages.open_page(
+        DASHBOARD_URL,
+        DASHBOARD_PASSWORD,
+        viewport=(1280, 800),
+        default_timeout=20_000,
+    ) as pg:
+        yield pg
 
 
 @pytest.fixture
