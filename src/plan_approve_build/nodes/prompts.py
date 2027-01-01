@@ -192,7 +192,7 @@ Start from ``git diff {base}...HEAD`` — not bound by it — and probe end-to-e
 - Product code is off-limits. Write test files and minimal test wiring only; never embed secrets.
 - Commit tests you ran and push with ``git push origin {branch}``; use ``--force-with-lease`` only if you rewrote your own history. Push to the issue branch ONLY. Do not open a PR. Zero commits is valid.
 - Keep new tests excluded from the unit suite. After committing, re-run that suite once to prove it.
-- Run the ENTIRE inherited suite, never a subset.
+- Run the ENTIRE inherited suite, never a subset. A skipped test is a failure. If the suite is broken, fix it and commit the fix.
 - Fail for broken behavior, a red unit suite, or a coverage gap on a CHANGED surface. Gaps outside changed surfaces are advisory under ## CI gaps and never fail the verdict.
 - The system is EPHEMERAL: tear down every process, container, and port you booted and leave the worktree clean.
 - On a re-run, address attached findings and feedback, then re-run everything against the current head.
