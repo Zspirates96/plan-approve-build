@@ -673,8 +673,8 @@ export default function NewIssuePage() {
                 // Issue #34 (1b): with NO model curated in Settings the
                 // "auto" option cannot honestly be offered (no pool to pick
                 // from) — warn instead of letting the picker sit on a blank
-                // option. Same warning palette as ModelWarningBanner;
-                // mobile-safe (flex-wrap + min-w-0, no fixed widths).
+                // option. Warning palette, mobile-safe (flex-wrap + min-w-0,
+                // no fixed widths).
                 <p
                   role="status"
                   className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-sm text-warning"

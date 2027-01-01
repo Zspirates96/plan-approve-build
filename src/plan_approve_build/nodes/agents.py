@@ -2923,8 +2923,8 @@ def run_stage_agent(
     ignores patches): the session is then recreated on the new model. The model
     resolves as: the explicit ``model`` argument (the ``auto`` sentinel
     resolves via the Settings priority list — an in-use probe on the stage's
-    server, then a short-prompt availability probe on the idle candidates; an
-    even-split fallback sets ``model_warning``) -> the server's own default
+    server, then a short-prompt availability probe on the idle candidates;
+    the least-loaded fallback chooses silently) -> the server's own default
     (unset model).
 
     RETRY ADOPTION: a node that fails hard never RETURNS, so its session id
@@ -3001,21 +3001,10 @@ def run_stage_agent(
     # the existing create + _session_model_matches machinery unchanged: a
     # stable load resolves the same idle model again (plain resume, no
     # churn); a shifted load recreates the session on the new model. The
-    # resolver never raises (every probe is best effort). Its fallback note
-    # rides the updates as ``model_warning`` (the thread page's banner); a
-    # healthy auto resolution writes None (clearing a stale warning); a
-    # NON-auto model leaves the field untouched (the key is omitted).
-    model_updates: dict = {}
+    # resolver never raises (every probe is best effort); its least-loaded
+    # fallback is silent and simply returns the chosen model.
     if is_auto_model(model):
-        model, note = resolve_auto_model(services, role)
-        if note is not None:
-            model_updates["model_warning"] = {
-                **note,
-                "node": stage_id,
-                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            }
-        else:
-            model_updates["model_warning"] = None
+        model = resolve_auto_model(services, role)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
     # The store tracking doubles as the in-flight intent marker — read it for
@@ -3319,7 +3308,6 @@ def run_stage_agent(
     return output, payload, {
         "sessions": sessions,
         "stage_models": record_stage_model(state, stage_id, model),
-        **model_updates,
     }
 
 

@@ -73,9 +73,8 @@ interface CuratedModelSelectProps {
    * page renders its OWN warning under the picker in that state (issue #34 —
    * "no model selected" copy); the gate/escalation cards keep the hint. */
   hideEmptyHint?: boolean;
-  /** Programmatic accessible name for callers without a visible ``<label>``
-   * (the warning banner's compact control row). Callers with a visible label
-   * should keep using ``id`` + ``htmlFor`` instead. */
+  /** Programmatic accessible name for callers without a visible ``<label>``.
+   * Callers with a visible label should keep using ``id`` + ``htmlFor`` instead. */
   ariaLabel?: string;
 }
 

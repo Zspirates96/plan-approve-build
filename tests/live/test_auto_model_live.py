@@ -1,21 +1,19 @@
 """LIVE integration tests — the auto-model resolver end to end over real HTTP.
 
-The unit suite (``tests/test_auto_model.py``) proves the resolver + the
-warning channel in-process over the mock transport. These tests prove the
-SAME contracts through the REAL stack — real Aegra server, real store reads
-(the graph factory loads ``pipeline/meta`` -> ``models`` through
+The unit suite (``tests/test_auto_model.py``) proves the resolver in-process
+over the mock transport. These tests prove the same selection contracts
+through the REAL stack — real Aegra server, real store reads (the graph
+factory loads ``pipeline/meta`` -> ``models`` through
 ``PipelineServices.from_store``), real graph factory, real OpenCode client
-code over HTTP, real probe round trips, and the thread page's warning
-banner through the state poller — which is where the moving parts actually
-meet.
+code over HTTP, and real probe round trips.
 
 The mock OpenCode server's ``/_mock/probe`` + ``/_mock/active`` controls
 script the two probes (unusable models / running sessions); ``/_mock/state``
 dumps the probe log + the session models the assertions read. All roles
 point at the SAME mock server (the ``stack`` fixture), so the role-scoping
 proof is the unit suite's host-aware request log — here the contracts are
-the CHOICE (which model the session lands on), the PROBE GATING (which
-models were probed), and the BANNER (the degraded-load notification).
+the CHOICE (which model the session lands on) and the PROBE GATING (which
+models were probed). The least-loaded fallback is silent.
 
 Booting: see ``tests/live/conftest.py`` (isolated postgres, mock OpenCode,
 ``aegra serve`` from THIS checkout, then ``PAB_LIVE=1``).
@@ -23,7 +21,6 @@ Booting: see ``tests/live/conftest.py`` (isolated postgres, mock OpenCode,
 
 from __future__ import annotations
 
-import os
 import time
 
 import httpx
@@ -31,13 +28,8 @@ import pytest
 
 from tests.live.conftest import MOCK_URL, STACK_URL as STACK
 
-pytestmark = pytest.mark.browser
-
 PINS_NS = ["pipeline", "pins"]
 META_NS = ["pipeline", "meta"]
-
-DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
-DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
 # The two curated models the tests seed (the priority list's order IS the
 # priority — first = most used).
@@ -113,18 +105,6 @@ def _auto_config(name: str) -> dict:
 # --------------------------------------------------------------------------
 # fixtures
 # --------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def page(dashboard_pages):
-    """Use the session browser with a module-isolated, logged-in context."""
-    with dashboard_pages.open_page(
-        DASHBOARD_URL,
-        DASHBOARD_PASSWORD,
-        viewport=(1280, 800),
-        default_timeout=15000,
-    ) as page:
-        yield page
 
 
 @pytest.fixture
@@ -241,16 +221,14 @@ def test_auto_skips_the_unusable_model(stack, _client, cleanup):
 
 
 # --------------------------------------------------------------------------
-# 2. The degraded-load warning banner (D8) through the state poller
+# 2. The silent least-loaded fallback over real HTTP
 # --------------------------------------------------------------------------
 
 
-def test_warning_banner_when_every_model_is_busy(stack, _client, cleanup, page):
+def test_fallback_when_every_model_is_busy_is_silent(stack, _client, cleanup):
     """Both curated models scripted RUNNING -> the plan stage's auto
-    resolution hits the even-split fallback: the state carries
-    ``model_warning`` (all_in_use) and the THREAD PAGE renders the warning
-    banner with the all_in_use copy — the notification rides the regular
-    state poll (no extra plumbing)."""
+    resolution hits the least-loaded fallback. The tie is broken by priority
+    and no warning state channel is written."""
     threads, items = cleanup
     _seed_models(_client)
     items.append((META_NS, "models"))
@@ -261,73 +239,50 @@ def test_warning_banner_when_every_model_is_busy(stack, _client, cleanup, page):
             "ses_foreign_b": {"providerID": "acme", "id": "auto-b"},
         },
     )
-    config_name = "it-auto-model-banner"
+    config_name = "it-auto-model-fallback"
     config = stack.put_config(config_name, _auto_config(config_name)["stages"])
     tid = stack.create_thread()
     threads.append(tid)
 
-    stack.start(tid, "Auto model banner when busy", config_name=config_name, config=config)
+    stack.start(tid, "Auto model fallback when busy", config_name=config_name, config=config)
     assert stack.interrupt_kind(tid) == "gate1"
 
-    # The state carries the warning (the fallback fired: tie -> priority
-    # order puts the stage on the first model, 1 active session each).
     values = stack.values(tid)
-    warning = values.get("model_warning")
-    assert warning is not None, values
-    assert warning["node"] == "plan"
-    assert warning["reason"] == "all_in_use"
-    assert warning["model"] == MODEL_A
-    assert warning["active"] == 1
-
-    # The thread page renders it (the banner is a live indicator driven by
-    # the polled state).
-    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
-    banner = page.locator("p[role='status']", has_text="Auto model selection")
-    banner.wait_for(state="visible", timeout=30_000)
-    text = banner.inner_text() or ""
-    assert "every model on the server is busy" in text
-    assert "stage plan" in text
-    assert MODEL_A in text
+    assert "model_warning" not in values
+    plan_session = values["sessions"]["plan"]
+    state = stack.mock_state()
+    assert state["sessions"][plan_session]["model"] == {
+        "providerID": "acme",
+        "id": "auto-a",
+    }
 
 
-def test_warning_banner_when_the_sole_idle_model_is_unusable(stack, _client, cleanup, page):
-    """The single-idle probe rule end to end: the top model is RUNNING (in
-    use) and the SOLE idle model is scripted UNUSABLE -> the availability
-    probe on that one idle model fails -> the even-split fallback carries
-    the warning (idle_unavailable — the idle model wins it with zero active
-    sessions) and the thread page shows the banner with the idle_unavailable
-    copy. Without the single-idle probe this would have been a silent,
-    healthy-looking resolution on a broken model."""
+def test_sole_idle_model_unusable_fallback_is_silent(stack, _client, cleanup):
+    """The single-idle probe rule end to end: the top model is RUNNING and
+    the sole idle model is scripted UNUSABLE. The probe fails, but the
+    least-loaded fallback still selects the idle model (zero active sessions)
+    silently; no warning state channel is written."""
     threads, items = cleanup
     _seed_models(_client)
     items.append((META_NS, "models"))
     _mock_active(_client, {"ses_foreign_a": {"providerID": "acme", "id": "auto-a"}})
     _mock_probe(_client, [MODEL_B])  # the sole idle model's probe fails
-    config_name = "it-auto-model-banner-single"
+    config_name = "it-auto-model-fallback-single"
     config = stack.put_config(config_name, _auto_config(config_name)["stages"])
     tid = stack.create_thread()
     threads.append(tid)
 
     stack.start(
-        tid, "Auto model banner when the idle one is unusable",
+        tid, "Auto model fallback when the idle one is unusable",
         config_name=config_name, config=config,
     )
     assert stack.interrupt_kind(tid) == "gate1"
 
     values = stack.values(tid)
-    warning = values.get("model_warning")
-    assert warning is not None, values
-    assert warning["node"] == "plan"
-    assert warning["reason"] == "idle_unavailable"
-    # The idle model itself wins the fallback (zero active sessions — the
-    # fewest); the probe is what turned the resolution into a WARNING.
-    assert warning["model"] == MODEL_B
-    assert warning["active"] == 0
-
-    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
-    banner = page.locator("p[role='status']", has_text="Auto model selection")
-    banner.wait_for(state="visible", timeout=30_000)
-    text = banner.inner_text() or ""
-    assert "no idle model is usable right now" in text
-    assert "stage plan" in text
-    assert MODEL_B in text
+    assert "model_warning" not in values
+    plan_session = values["sessions"]["plan"]
+    state = stack.mock_state()
+    assert state["sessions"][plan_session]["model"] == {
+        "providerID": "acme",
+        "id": "auto-b",
+    }
