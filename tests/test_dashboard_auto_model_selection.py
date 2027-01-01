@@ -24,9 +24,10 @@ the other dashboard changes are protected (see
   "no model selected" warning with the warning palette;
 - create page + thread page: no ``default_model`` store reads remain (the
   store default is dead — D3);
-- thread page: ``ThreadState.values`` carries ``model_warning`` and the
-  warning banner renders from it with the warning palette + both reason
-  strings (D8 — the degraded-load notification);
+- thread page: the degraded-load warning banner, dismissal store, and
+  active-session re-check proxy are gone — while the thread page's delete
+  still sweeps the legacy ``pipeline/model_warnings`` items, and the two
+  deleted modules (the dismissal helper + the proxy route) stay deleted;
 - ``node-drawer.tsx``: the per-node model field's datalist offers the
   "auto" sentinel and the hint explains it (the system picks from the
   Settings priority list).
@@ -47,10 +48,6 @@ _ISSUES_PAGE = _DASHBOARD / "app" / "issues" / "page.tsx"
 _THREAD_PAGE = _DASHBOARD / "app" / "issues" / "[id]" / "page.tsx"
 _NODE_DRAWER = _DASHBOARD / "components" / "node-drawer.tsx"
 _STAGE_SESSIONS = _DASHBOARD / "components" / "stage-sessions.tsx"
-_MODEL_WARNING = _DASHBOARD / "lib" / "model-warning.ts"
-_ACTIVE_SESSIONS_ROUTE = (
-    _DASHBOARD / "app" / "api" / "servers" / "active-sessions" / "route.ts"
-)
 
 
 def test_settings_default_model_select_is_gone() -> None:
@@ -147,7 +144,7 @@ def test_create_page_defaults_the_picker_to_auto_and_warns_when_empty() -> None:
     # page renders its own warning in that state).
     assert "hideEmptyHint" in page
     # The warning copy (issue: "no model selected please select model in the
-    # setting page") + the warning palette (ModelWarningBanner's).
+    # setting page") + the warning palette.
     assert "No model selected" in page
     assert "please select a model in the settings page" in page
     assert "border-warning/40 bg-warning/5" in page
@@ -177,50 +174,41 @@ def test_create_and_thread_pages_drop_the_store_default_read() -> None:
     assert "default_model" not in thread
 
 
-def test_thread_page_model_warning_banner() -> None:
-    """D8: the thread page renders the degraded-load warning from the
-    polled state — ``ThreadState.values`` carries ``model_warning``, the
-    banner uses the warning palette, and both fallback reasons have their
-    own copy."""
+def test_thread_page_has_no_model_warning_banner() -> None:
+    """The auto-model degraded-load notification is gone from the thread
+    page; selection remains silent."""
     page = _THREAD_PAGE.read_text(encoding="utf-8")
-    # The state channel is typed ...
-    assert "model_warning?:" in page
-    # ... and rendered from it (live indicator, no extra plumbing).
-    assert "values.model_warning" in page
-    assert "ModelWarningBanner" in page
-    # The warning palette (the queue-paused banner's) + mobile wrapping.
-    assert "border-warning/40 bg-warning/5" in page
-    assert "min-w-0" in page
-    # Both reasons carry their own copy.
-    assert "every model on the server is busy" in page
-    assert "no idle model is usable right now" in page
-    assert "all_in_use" in page
+    for forbidden in (
+        "ModelWarningBanner",
+        "model_warning?:",
+        "values.model_warning",
+        "no idle model is usable",
+        "every model on the server is busy",
+    ):
+        assert forbidden not in page, forbidden
 
 
-def test_thread_page_dismisses_and_rechecks_the_model_warning() -> None:
-    """Issue #45: a manual model choice and the interval re-check both write
-    the store-backed dismissal; the re-check is ACTIVE-check only and never
-    calls a model-generation endpoint."""
+def test_thread_page_has_no_model_warning_dismissal_or_recheck() -> None:
+    """The warning's dismissal store and active-session polling loop were
+    removed with the banner. Old dismissal items are only swept on delete."""
     page = _THREAD_PAGE.read_text(encoding="utf-8")
-    assert "dismissModelWarning(" in page
-    assert "MODEL_RECHECK_INTERVAL_MS" in page
-    assert "/api/servers/active-sessions" in page
-    assert '"user_choice"' in page
-    assert '"recheck_cleared"' in page
-    assert "MODEL_WARNING_NS" in page
-    assert "removeSideItems([...MODEL_WARNING_NS])" in page
-    # The banner's controls are human- AND machine-readable: the button's
-    # visible text is a literal ampersand (not a JSX entity) and the compact
-    # picker carries an aria-label (no visible label in the control row).
-    assert '"Apply & dismiss"' in page
-    assert 'ariaLabel="Model to apply to this issue\'s agent stages"' in page
+    for forbidden in (
+        "dismissModelWarning",
+        "loadModelWarningDismissal",
+        "isWarningDismissed",
+        "MODEL_WARNING_NS",
+        "MODEL_RECHECK_INTERVAL_MS",
+        "/api/servers/active-sessions",
+        "recheck_cleared",
+    ):
+        assert forbidden not in page, forbidden
 
 
-def test_issues_page_delete_sweeps_the_model_warning_dismissal() -> None:
+def test_issues_page_delete_sweeps_legacy_model_warning_dismissals() -> None:
     """The consolidated /issues page deletes threads through its own
-    ``deleteThreadSafely`` (single + bulk paths), so its side-item sweep must
-    include ``pipeline/model_warnings`` too — otherwise list-page deletions
-    orphan the dismissal item."""
+    ``deleteThreadSafely`` (single + bulk paths), so its side-item sweep still
+    includes legacy ``pipeline/model_warnings`` items — otherwise list-page
+    deletions orphan records written before the warning was removed."""
     source = _ISSUES_PAGE.read_text(encoding="utf-8")
     start = source.index("async function deleteThreadSafely")
     end = source.index("async function confirmDelete", start)
@@ -233,6 +221,41 @@ def test_issues_page_delete_sweeps_the_model_warning_dismissal() -> None:
         assert re.search(
             rf'\[\s*"pipeline",\s*"{namespace}"\s*\]', segment
         ), namespace
+
+
+def test_thread_page_delete_sweeps_legacy_model_warning_dismissals() -> None:
+    """The thread page's OWN delete flow (``deleteIssue``) keeps retiring
+    legacy ``pipeline/model_warnings`` items — older threads may still carry
+    dismissal records and nothing reads the namespace any more, so the two
+    delete paths are the only places they ever die. The /issues page's sweep
+    is pinned above; this is the thread page's own copy of the contract
+    (the sweep moved from the deleted ``MODEL_WARNING_NS`` constant to the
+    literal — the absence pins above keep the constant away, this one keeps
+    the sweep itself alive)."""
+    page = _THREAD_PAGE.read_text(encoding="utf-8")
+    start = page.index("async function deleteIssue")
+    end = page.index("const values = state?.values ?? {}", start)
+    segment = page[start:end]
+    assert re.search(
+        r'\[\s*"pipeline",\s*"model_warnings"\s*\]', segment
+    ), segment
+    # The existing per-thread sweeps stay in the same function.
+    for namespace in ("SESSIONS_NS", "OUTPUTS_NS", "NODES_NS", "EVENTS_NS"):
+        assert f"removeSideItems({namespace})" in segment, namespace
+
+
+def test_the_warning_machinery_modules_stay_deleted() -> None:
+    """The dismissal helper (``lib/model-warning.ts``) and the active-sessions
+    re-check proxy (``app/api/servers/active-sessions/route.ts``) were deleted
+    with the banner. Neither file may come back: the absence pins above keep
+    the thread page's callers away, and these keep the modules themselves
+    dead (the repo's leftover sweep treats both names as removed)."""
+    assert not (_DASHBOARD / "lib" / "model-warning.ts").exists(), (
+        "lib/model-warning.ts must stay deleted with the banner"
+    )
+    assert not (
+        _DASHBOARD / "app" / "api" / "servers" / "active-sessions" / "route.ts"
+    ).exists(), "the active-sessions re-check proxy must stay deleted"
 
 
 def test_thread_page_model_metadata_merges_live_tracking() -> None:
@@ -248,28 +271,6 @@ def test_model_select_supports_an_aria_label() -> None:
     source = _MODEL_SELECT.read_text(encoding="utf-8")
     assert "ariaLabel?: string" in source
     assert "aria-label={ariaLabel}" in source
-
-
-def test_active_sessions_route_uses_basic_auth_and_session_routes_only() -> None:
-    """The re-check proxy authenticates with HTTP Basic and lists active
-    sessions (+ each session's pinned model). It must NEVER expose the
-    expensive availability probe — that stays backend-only and idle-gated."""
-    source = _ACTIVE_SESSIONS_ROUTE.read_text(encoding="utf-8")
-    assert "Basic ${Buffer.from(`opencode:${password}`)" in source
-    assert "/api/session/active" in source
-    assert "/api/session/" in source
-    assert "AbortSignal.timeout(8000)" in source
-    assert "cache: \"no-store\"" in source
-    assert "generate/text" not in source
-    assert "experimental" not in source
-
-
-def test_model_warning_helper_is_keyed_by_warning_at() -> None:
-    source = _MODEL_WARNING.read_text(encoding="utf-8")
-    assert "MODEL_WARNING_NS" in source
-    assert "dismissed_warning_at" in source
-    assert "warningAt === dismissedAt" in source
-    assert "storePut(" in source
 
 
 def test_stage_sessions_parse_the_live_model() -> None:

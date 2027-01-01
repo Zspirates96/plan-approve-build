@@ -518,8 +518,7 @@ def test_session_token_route_unreachable_server(api: httpx.Client) -> None:
 
 def test_session_token_route_unwraps_the_data_envelope(api: httpx.Client, _client: httpx.Client) -> None:
     """The real OpenCode server wraps its session-route answers in the
-    ``{ data: ... }`` envelope (the dashboard's active-sessions proxy
-    unwraps the very same shape); the session-token route must unwrap the
+    ``{ data: ... }`` envelope; the session-token route must unwrap the
     pairing answers the same way. Script the mock to answer WRAPPED and
     prove the exchange still yields a valid credential."""
     r = _client.post(

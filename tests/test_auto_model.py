@@ -1,13 +1,13 @@
-"""Unit tests for the auto-model resolver, the warning channel, and the
-"auto" sentinel's graph-level behavior.
+"""Unit tests for the auto-model resolver and the "auto" sentinel's
+graph-level behavior.
 
 The resolver (``plan_approve_build.opencode.auto_model``) picks the model
 when a stage's ``work.model`` is the ``"auto"`` sentinel: the Settings
-priority list drives the choice, the stage's ROLE server answers the two
-probes (in-use sessions / availability), and the even-split fallback
-carries a warning note into ``PipelineState.model_warning`` (the thread
-page's banner). Everything runs over ``mock_services()`` — its three role
-URLs are distinct (``http://mock-dev`` / ``http://mock-test`` /
+priority list drives the choice, and the stage's ROLE server answers the two
+probes (in-use sessions / availability). The least-loaded fallback is silent;
+these tests keep the selection and probe-order contracts without a warning
+channel. Everything runs over ``mock_services()`` — its three role URLs are
+distinct (``http://mock-dev`` / ``http://mock-test`` /
 ``http://mock-production``) over ONE mock instance, so the host-aware
 ``mock.requests`` log shows WHERE a probe landed.
 """
@@ -119,7 +119,7 @@ def test_empty_list_resolves_to_server_default():
     (the UI hides "auto" then — issue point 8)."""
     services, mock, gh = mock_services()
     services.auto_models = []
-    assert resolve_auto_model(services, "dev") == (None, None)
+    assert resolve_auto_model(services, "dev") is None
     assert mock.requests == []
     assert mock.model_probes == []
 
@@ -129,9 +129,8 @@ def test_single_model_no_probes():
     probe (issue point 9 — nothing to choose)."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/only-one"]
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/only-one"
-    assert note is None
     assert mock.requests == []
     assert mock.model_probes == []
 
@@ -142,9 +141,8 @@ def test_multiple_idle_first_usable_in_priority_order_wins():
     wins (issue points 3/5)."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b", "opencode/c"]
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/a"  # priority order
-    assert note is None
     # >1 idle -> every idle model probed (completion order is nondeterministic
     # under the concurrent probes — the SET is the contract).
     assert sorted(mock.model_probes) == ["opencode/a", "opencode/b", "opencode/c"]
@@ -153,35 +151,28 @@ def test_multiple_idle_first_usable_in_priority_order_wins():
 def test_busy_top_priority_skipped_single_idle_probed_and_wins():
     """The top-priority model is busy (a foreign running session) -> the
     next idle model wins. The idle set is probed even when it holds EXACTLY
-    ONE model (the probe result decides whether the resolution is healthy —
-    usable -> it wins, no note / warning banner)."""
+    ONE model; a usable probe result selects it regardless of priority."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     _foreign_running(mock, "ses_busy", "opencode", "a")
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/b"
-    assert note is None
-    # The in-use probe ran AND the availability probe ran on the single
-    # idle model (it is usable — no warning).
+    # The in-use probe ran AND the availability probe ran on the single idle model.
     assert any("/api/session/active" in r for r in mock.requests)
     assert mock.model_probes == ["opencode/b"]
 
 
-def test_single_idle_model_unusable_falls_back_with_note():
-    """The sole idle model's availability probe FAILS -> the resolution is
-    degraded: the even-split fallback fires (fewest active sessions — the
-    idle model itself, zero sessions) and the note carries
-    reason="idle_unavailable" — the thread page's warning banner. The probe
-    on the single idle model is what bought the warning."""
+def test_single_idle_model_unusable_falls_back_to_it_anyway():
+    """The sole idle model's availability probe fails, but the least-loaded
+    fallback still selects it because it has zero active sessions. The probe
+    no longer produces a user-facing warning; it only records availability for
+    this resolution."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     _foreign_running(mock, "ses_busy", "opencode", "a")  # a in use
     mock.set_unusable("opencode/b")  # b idle but its probe fails
-    model, note = resolve_auto_model(services, "dev")
-    # b has zero active sessions (the fewest) -> it wins the fallback ...
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/b"
-    # ... WITH the degraded note (the banner the healthy path never shows).
-    assert note == {"reason": "idle_unavailable", "model": "opencode/b", "active": 0}
     assert mock.model_probes == ["opencode/b"]
 
 
@@ -193,39 +184,32 @@ def test_sessions_without_a_model_are_not_attributed():
     services.auto_models = ["opencode/a", "opencode/b"]
     mock.sessions["ses_default"] = {"prompts": [], "responses": [], "env": {}, "model": None}
     mock.mark_running("ses_default")
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/a"  # both still idle -> probe -> priority order
-    assert note is None
     assert sorted(mock.model_probes) == ["opencode/a", "opencode/b"]
 
 
-def test_all_in_use_even_split_fewest_sessions_wins():
+def test_every_model_busy_fewest_sessions_wins():
     """Every selected model in use -> NO availability probe; the model with
-    the FEWEST active sessions wins; the note carries reason="all_in_use" +
-    the chosen model + its count (issue point 10, D8)."""
+    the FEWEST active sessions wins (issue point 10)."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     _foreign_running(mock, "ses_a1", "opencode", "a")
     _foreign_running(mock, "ses_b1", "opencode", "b")
     _foreign_running(mock, "ses_b2", "opencode", "b")
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/a"  # 1 active session vs b's 2
-    assert note == {"reason": "all_in_use", "model": "opencode/a", "active": 1}
     assert mock.model_probes == []  # no idle models -> nothing to probe
 
 
-def test_all_in_use_tie_broken_by_priority():
+def test_every_model_busy_tie_broken_by_priority():
     """Equal active-session counts -> the priority order decides."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     _foreign_running(mock, "ses_a1", "opencode", "a")
     _foreign_running(mock, "ses_b1", "opencode", "b")
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/a"  # tie -> first in the ordered list
-    assert note is not None
-    assert note["reason"] == "all_in_use"
-    assert note["model"] == "opencode/a"
-    assert note["active"] == 1
 
 
 def test_unusable_idle_model_skipped_usable_wins():
@@ -236,28 +220,25 @@ def test_unusable_idle_model_skipped_usable_wins():
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     mock.set_unusable("opencode/a")  # a is idle but its probe answers 502
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/b"
-    assert note is None
     assert sorted(mock.model_probes) == ["opencode/a", "opencode/b"]
     # The model comes back online: the NEXT resolution probes again.
     mock.set_unusable()
-    model2, note2 = resolve_auto_model(services, "dev")
+    model2 = resolve_auto_model(services, "dev")
     assert model2 == "opencode/a"  # priority order again
-    assert note2 is None
 
 
-def test_every_idle_probe_fails_even_split_with_note():
-    """Every idle model's probe fails -> the even-split fallback with
-    reason="idle_unavailable"; the resolver NEVER raises (D4)."""
+def test_every_idle_probe_fails_least_loaded_fallback():
+    """Every idle model's probe fails -> the least-loaded fallback still
+    chooses a model; the resolver NEVER raises."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     mock.set_unusable("opencode/a", "opencode/b")
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     # Both idle, both probes failed -> fallback; no running sessions ->
     # every count is zero -> priority order.
     assert model == "opencode/a"
-    assert note == {"reason": "idle_unavailable", "model": "opencode/a", "active": 0}
 
 
 def test_probes_hit_the_role_server_only():
@@ -296,17 +277,12 @@ def test_unreachable_server_degrades_to_priority_pick():
     the in-use probe contributes nothing, the availability filtering is
     moot -> the priority-order pick; the resolver never raises."""
     services = _unreachable_services(["opencode/a", "opencode/b"])
-    model, note = resolve_auto_model(services, "dev")
+    model = resolve_auto_model(services, "dev")
     assert model == "opencode/a"  # no in-use information -> priority order
-    # The fallback path ran (every probe failed) -> the note is carried.
-    assert note is not None
-    assert note["reason"] == "idle_unavailable"
-    assert note["model"] == "opencode/a"
-    assert note["active"] == 0
 
 
 # --------------------------------------------------------------------------
-# Graph level: the sentinel flows through the stages + the warning channel
+# Graph level: the sentinel flows through the stages and session lifecycle
 # --------------------------------------------------------------------------
 
 
@@ -331,7 +307,6 @@ def test_auto_with_empty_list_sends_no_ref():
     # only the resolver's two probe routes must be absent).
     assert not any("/api/session/active" in r for r in mock.requests)
     assert not any("/generate/text" in r for r in mock.requests)
-    assert result.get("model_warning") is None
 
 
 def test_auto_plan_session_carries_the_resolved_model():
@@ -343,7 +318,6 @@ def test_auto_plan_session_carries_the_resolved_model():
     result = g.invoke(_initial(), {"configurable": {"thread_id": "auto-resolved"}})
     session = mock.sessions[result["sessions"]["plan"]]
     assert session["model"] == {"providerID": "opencode", "id": "model-a"}
-    assert result.get("model_warning") is None  # healthy resolution
 
 
 def test_auto_resolution_rides_the_live_session_tracking():
@@ -408,65 +382,29 @@ def test_auto_rechecks_before_every_stage_prompt():
     }
 
 
-def test_warning_channel_set_then_cleared():
-    """D8 at graph level: all models scripted in use -> the plan run's
-    even-split fallback writes ``model_warning`` (node/reason/model/active);
-    with the load freed, a gate-reject retry resolves normally and the
-    field is CLEARED (None)."""
+def test_all_busy_fallback_places_plan_and_keeps_warning_channel_dead():
+    """All models scripted in use -> the plan run's least-loaded fallback is
+    silent and still places the session on the expected model. The removed
+    ``model_warning`` channel must stay absent from graph results."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/model-a", "opencode/model-b"]
     _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
     _foreign_running(mock, "ses_busy_b", "opencode", "model-b")
     g = build_graph(checkpointer=MemorySaver(), config=_auto_config(), services=services)
-    cfg = {"configurable": {"thread_id": "auto-warn"}}
+    cfg = {"configurable": {"thread_id": "auto-fallback"}}
     result = g.invoke(_initial(), cfg)
-    warning = result["model_warning"]
-    assert warning is not None
-    assert warning["node"] == "plan"
-    assert warning["reason"] == "all_in_use"
-    assert warning["model"] == "opencode/model-a"  # tie -> priority order
-    assert warning["active"] == 1
-    assert warning["at"]
-    # The session landed on the fallback model.
+    assert "model_warning" not in result
+    # Tie on active-session count -> priority order puts the stage on model-a.
     assert mock.sessions[result["sessions"]["plan"]]["model"] == {
         "providerID": "opencode",
         "id": "model-a",
     }
-    # The load frees up: the retry's auto resolution is healthy -> cleared.
     mock.running_sessions.clear()
     result = g.invoke(
         Command(resume={"action": "reject", "note": "redo", "reject_target": "plan"}),
         cfg,
     )
-    assert result.get("model_warning") is None
-
-
-def test_non_auto_stage_leaves_model_warning_untouched():
-    """A NON-auto resolution omits the key: the last auto warning stays
-    visible until the next auto resolution (plain overwrite semantics)."""
-    services, mock, gh = mock_services()
-    services.auto_models = ["opencode/model-a", "opencode/model-b"]
-    _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
-    _foreign_running(mock, "ses_busy_b", "opencode", "model-b")
-    config = PipelineConfig.model_validate(
-        {
-            "name": "warn-untouched",
-            "stages": [
-                {"id": "plan", "kind": "plan", "work": {"model": "auto"}},
-                {"id": "gate1", "kind": "gate"},
-                {"id": "implement", "kind": "implement", "work": {"model": "strata/qwen4"}},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "warn-untouched"}}
-    result = g.invoke(_initial(), cfg)
-    assert result["model_warning"]["node"] == "plan"  # the auto stage degraded
-    # Approve: the implement stage runs with an EXPLICIT model — its updates
-    # omit the key, so the plan's warning is STILL there.
-    result = g.invoke(Command(resume={"action": "approve", "note": None}), cfg)
-    assert result["model_warning"]["node"] == "plan"
-    assert result["sessions"]["implement"]  # implement ran on its explicit model
+    assert "model_warning" not in result
 
 
 def test_auto_session_recreation_on_model_change():
@@ -553,17 +491,17 @@ def test_auto_and_explicit_models_coexist_across_stages():
     }
 
 
-def test_parallel_reviewers_carry_the_last_resolution_warning():
+def test_parallel_reviewers_resolve_auto_independently():
     """The review stage's parallel reviewers each resolve "auto"
-    independently; the node's merge carries the LAST resolution's warning
-    (same server, same load -> identical notes)."""
+    independently. With every model busy, both least-loaded resolutions use
+    the same priority tie-break and the result carries no warning channel."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/model-a", "opencode/model-b"]
     _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
     _foreign_running(mock, "ses_busy_b", "opencode", "model-b")
     config = PipelineConfig.model_validate(
         {
-            "name": "review-warn",
+            "name": "review-parallel-auto",
             "stages": [
                 {"id": "plan", "kind": "plan", "work": {"model": "strata/qwen4"}},
                 {"id": "gate1", "kind": "gate"},
@@ -573,15 +511,15 @@ def test_parallel_reviewers_carry_the_last_resolution_warning():
         }
     )
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "review-warn"}}
-    g.invoke(_initial(), cfg)  # plan -> gate1 (explicit model: no warning)
+    cfg = {"configurable": {"thread_id": "review-parallel-auto"}}
+    g.invoke(_initial(), cfg)
     result = g.invoke(Command(resume={"action": "approve", "note": None}), cfg)
-    # implement (explicit) + review x2 (auto, both models busy -> the
-    # even-split fallback) -> the merge carries the LAST reviewer's warning.
-    # (Review is the last stage: clean -> the done node, no interrupt.)
     assert "__interrupt__" not in result
-    warning = result["model_warning"]
-    assert warning["node"] == "review"
-    assert warning["reason"] == "all_in_use"
-    assert warning["model"] == "opencode/model-a"  # tie -> priority order
-    assert warning["active"] == 1
+    assert "model_warning" not in result
+    reviewer_sessions = [result["sessions"]["review:0"], result["sessions"]["review:1"]]
+    assert len(reviewer_sessions) == 2
+    for session_id in reviewer_sessions:
+        assert mock.sessions[session_id]["model"] == {
+            "providerID": "opencode",
+            "id": "model-a",
+        }
