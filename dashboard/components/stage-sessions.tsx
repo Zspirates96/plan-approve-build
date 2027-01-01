@@ -1,7 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { buildSessionUrl, copyText, isLoopbackHost } from "@/lib/session-links";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import {
+  appendAuthToken,
+  buildSessionUrl,
+  copyText,
+  fetchSessionAuthToken,
+  isLoopbackHost,
+} from "@/lib/session-links";
 import { storeSearch } from "@/lib/store";
 import { IconCheck, IconCopy } from "./icons";
 
@@ -35,7 +46,9 @@ export interface ThreadSessionData {
 }
 
 const SESSION_LINK_TITLE =
-  "Open this session in the OpenCode web UI. It asks for the server password — use Copy password. " +
+  "Open this session in the OpenCode web UI — the dashboard hands it a fresh session token, " +
+  "so it opens signed in. When the exchange fails (stale password, a server without the " +
+  "pairing API) the sign-in panel asks for the password — use Copy password. " +
   "From other machines the OpenCode server must listen on all interfaces " +
   "(opencode serve --hostname 0.0.0.0) with this port allowed through the firewall.";
 
@@ -143,9 +156,47 @@ function entryLabel(key: string): string {
 }
 
 /**
+ * Unmodified primary click on a session link (issue #7): exchange the role's
+ * server password for a session token and open the tokenized deep link, so
+ * the web UI opens SIGNED IN instead of asking for the password. The
+ * anchor's href stays the PLAIN deep link, and everything except this one
+ * gesture keeps it: modified clicks (new window/tab, copy address), middle
+ * clicks, keyboard activation, and every failure path (no password, failed
+ * exchange, server without the pairing API) fall back to the native
+ * navigation + sign-in flow. The tab is opened SYNCHRONOUSLY inside the user
+ * gesture — mobile popup blockers reject window.open once an await has run —
+ * then navigated when the exchange lands (blank tab meanwhile; a failure
+ * navigates it to the plain link anyway).
+ */
+async function openSessionWithToken(
+  e: ReactMouseEvent<HTMLAnchorElement>,
+  href: string,
+  server: ServerEntry | undefined,
+): Promise<void> {
+  if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+    return;
+  }
+  if (!server?.password) return; // nothing to exchange — plain link natively
+  const win = window.open("", "_blank");
+  if (!win) return; // even the gesture-open was refused — keep the native link
+  e.preventDefault();
+  win.opener = null;
+  const authToken = await fetchSessionAuthToken(server.url, server.password);
+  if (win.closed) return; // the tab was closed before the exchange landed
+  const target = authToken ? (appendAuthToken(href, authToken) ?? href) : href;
+  try {
+    win.location.href = target;
+  } catch {
+    // The tab went away mid-navigation — the plain link is one click away.
+  }
+}
+
+/**
  * The session-link row at the top of an agent stage's panel: one deep link per
- * OpenCode session the stage created, plus the Copy-password button for the
- * role's server (the web UI's sign-in panel needs it; it changes on every
+ * OpenCode session the stage created — a click exchanges the role's server
+ * password for a session token (same-origin proxy) so the web UI opens
+ * SIGNED IN, falling back to the plain deep link + sign-in panel — plus the
+ * Copy-password button for that fallback (the password changes on every
  * `opencode serve` restart).
  */
 export function StageSessionLinks({
@@ -177,6 +228,7 @@ export function StageSessionLinks({
             rel="noreferrer"
             title={SESSION_LINK_TITLE}
             className="font-medium text-accent underline underline-offset-2"
+            onClick={(e) => void openSessionWithToken(e, href, server)}
           >
             {label} ↗
           </a>

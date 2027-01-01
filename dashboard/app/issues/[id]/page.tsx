@@ -2559,10 +2559,12 @@ export default function ThreadDetailPage() {
             </summary>
             <div className="mt-2">
               {/* Every stage with a tracked session: the OpenCode web-UI session
-                  link(s) + the server password copy button (the UI's sign-in
-                  needs it). Shell stages (verify/deploy) run their command in a
-                  session too; gates and the issue panel have none — the row
-                  renders nothing when a stage has no tracked session. */}
+                  link(s) — a click hands the UI a session token so it opens
+                  signed in — + the server password copy button (the sign-in
+                  fallback needs it). Shell stages (verify/deploy) run their
+                  command in a session too; gates and the issue panel have
+                  none — the row renders nothing when a stage has no tracked
+                  session. */}
               <StageSessionLinks stageId={stage.id} data={sessionData} />
               {isFailed && values.stage_error?.error && (
                 <p role="alert" className="mb-2 text-xs text-danger">

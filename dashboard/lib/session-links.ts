@@ -16,10 +16,18 @@
 // alike) BEFORE the key is computed: the rewritten origin is what the browser
 // will see as `location.origin`.
 //
-// Opening the link shows the web UI's sign-in panel (the server password);
-// the dashboard never embeds credentials in the URL — the Copy-password
-// button beside the link covers pasting it (and the 30-day session cookie
-// means it is only needed once per host:port).
+// The dashboard never embeds the server PASSWORD in a URL. A click normally
+// exchanges it for a session credential instead: the same-origin proxy
+// (app/api/servers/session-token/route.ts) walks OpenCode's pairing API
+// (POST /api/pair with the password, then GET /auth/connect/<code> for a
+// session token), and the token rides the link as an `auth_token` query
+// parameter — the web app consumes it at startup and strips it from the
+// address bar, so the session opens SIGNED IN. When the exchange is
+// impossible or fails (no stored password, a server without the pairing
+// API, a stale password) the plain deep link opens into the web UI's
+// sign-in panel instead — the Copy-password button beside the link covers
+// pasting the password there (and a signed-in browser stays signed in for
+// later visits).
 
 /** Hosts that only resolve on the machine itself. */
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
@@ -81,6 +89,61 @@ export function buildSessionUrl(
   const origin = `${url.protocol}//${host}${port}`;
 
   return `${origin}/server/${base64UrlEncode(origin)}/session/${encodeURIComponent(sessionId)}`;
+}
+
+/**
+ * Append the `auth_token` credential to a built deep link (issue #7): the
+ * OpenCode web app reads the parameter at startup, uses it as the server
+ * credential, and removes it from the address bar before rendering. The
+ * value is STANDARD Base64 (the route builds it that way); URLSearchParams
+ * does the percent-encoding — a bare `+` in the value would otherwise
+ * decode as a space (and `=`/`/` need their escapes too). Returns null when
+ * the link itself is not parseable (the caller keeps the plain link).
+ */
+export function appendAuthToken(
+  sessionUrl: string,
+  authToken: string,
+): string | null {
+  try {
+    const url = new URL(sessionUrl);
+    url.searchParams.set("auth_token", authToken);
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Exchange the server password for a single-use OpenCode session token via
+ * the dashboard's same-origin proxy (app/api/servers/session-token/route.ts)
+ * — the browser cannot reach the OpenCode server cross-origin (CORS), and
+ * the password must not ride a URL. Returns the standard-Base64 `auth_token`
+ * value, or null whenever the exchange is impossible or fails: no password
+ * configured, unreachable server, a stale password, or a server without the
+ * pairing API. Callers fall back to the plain deep link + sign-in flow on
+ * null. The token is never stored, logged, or reused — a fresh one is minted
+ * per click.
+ */
+export async function fetchSessionAuthToken(
+  serverUrl: string,
+  password: string | undefined,
+): Promise<string | null> {
+  if (!password) return null;
+  try {
+    const res = await fetch("/api/servers/session-token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: serverUrl, password }),
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { authToken?: unknown };
+    return typeof data.authToken === "string" && data.authToken !== ""
+      ? data.authToken
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
