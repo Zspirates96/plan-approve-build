@@ -99,13 +99,24 @@ class RealGitClient:
     """The OpenCode client surface ``ensure_worktree``/``cleanup_branches``
     touch, executed against real git. ``find_project`` returns None — the
     fresh-clone shape — so worktrees go through plain ``git worktree add``
-    (the path a hand-cloned workspace takes)."""
+    (the path a hand-cloned workspace takes). The runtime MCP registry
+    (``opencode/mcp_config.py`` injects the toolchain at every
+    ``ensure_worktree``) is recorded + answered CONNECTED like the unit
+    mock's default — the readiness gate converges on the first read; these
+    tests pin the GIT paths, not the injection."""
 
     def __init__(self) -> None:
         self.commands: list[str] = []
         # Keep the full call shape (cwd + timeout) for the provisioning
         # toolchain pins; ``commands`` remains the command-text history.
         self.calls: list[dict] = []
+        # The runtime MCP registry's record (the injection's PUTs, the
+        # worktree-teardown sweep's removes, the gate's /connect levers +
+        # the entries they landed) — the unit mock's shapes.
+        self.mcp_servers: dict[str, dict] = {}
+        self.mcp_puts: list[dict] = []
+        self.mcp_removes: list[dict] = []
+        self.mcp_connects: list[str] = []
 
     def run_shell_command(
         self,
@@ -136,6 +147,27 @@ class RealGitClient:
 
     def create_worktree(self, project_id: str, *, branch: str | None = None, name: str | None = None) -> str:
         raise AssertionError("no project registration — _shell_worktree must be used")
+
+    # -- the runtime MCP registry (opencode/mcp_config.py) --------------------
+
+    def add_mcp_server(self, name: str, config: dict, *, location: str) -> None:
+        self.mcp_puts.append({"name": name, "config": config, "location": location})
+        self.mcp_servers[name] = config if isinstance(config, dict) else {}
+
+    def list_mcp_servers(self, *, location: str) -> list[dict]:
+        # The unit mock's DEFAULT: every registered entry reports connected
+        # (the gate converges on the first read — no lever ever fires).
+        return [
+            {"name": name, "status": {"status": "connected"}}
+            for name in self.mcp_servers
+        ]
+
+    def connect_mcp_server(self, name: str, *, location: str) -> None:
+        self.mcp_connects.append(name)
+
+    def remove_mcp_server(self, name: str, *, location: str) -> None:
+        self.mcp_removes.append({"name": name, "location": location})
+        self.mcp_servers.pop(name, None)
 
 
 @dataclass
