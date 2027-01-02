@@ -19,6 +19,15 @@ clean-state contract in-process. These tests prove it through the REAL stack:
    ``test_dashboard_escalate_bypass.py`` (the paused-state read and the
    resume stream are the mocked boundaries; the store/pin/thread identity
    are real), pinning the captured terminal state write.
+4. **the FULL-SEED sweeps** — the tests above arm only ``stage_error`` /
+   ``escalation`` naturally; these seed the ENTIRE 26-field stale set through
+   the run input (the residue shape a previous round leaves), prove the
+   topology never touches it before the decision, and pin that the terminal
+   decision clears ALL of it through the real checkpoint machinery — AND the
+   issue page RENDERS the terminal contract (the completion/cancelled banner,
+   no red "failed" treatment on any node card). The cancel twin also pins
+   the PR-close ordering on the real stack (a seeded ``pr_number`` with no
+   ``pipeline/github`` config: the close attempt fails loudly, never skips).
 
 (The config-delete cancel on the pipeline page is pinned by
 ``test_pipeline_delete_config_timing.py`` — it seeds the stale set on the
@@ -211,6 +220,205 @@ def test_cancel_clears_the_stale_state(stack):
     assert "branches" in delta and delta["branches"] != "none"
     assert delta["pr"] == "none"
     assert after["timeline"], "the history must survive the terminal decision"
+
+
+# --------------------------------------------------------------------------
+# The FULL-SEED sweeps: the two tests above arm only ``stage_error`` /
+# ``escalation`` naturally (this topology never reaches verify/review/test/
+# pr, so the other fields were already None). These seed the ENTIRE 26-field
+# stale set through the run INPUT — the residue shape a previous round would
+# leave — prove NOTHING in the topology touches it before the decision, then
+# pin that the terminal decision clears ALL of it through the real
+# checkpoint machinery AND the issue page RENDERS the terminal contract
+# (the completion/cancelled banner, no red "failed" treatment on any node
+# card — its only source, ``stage_error``, is gone).
+# --------------------------------------------------------------------------
+
+
+def _full_stale_seed() -> dict:
+    """The previous round's residue: every one of the 26 fields carrying a
+    live stale value. ``stop_request`` names a DIFFERENT stage — the work
+    wrapper clears a non-matching flag at the next node's entry — so it rides
+    the sweep, not the survived set; ``stage_error`` / ``escalation`` are
+    rewritten by the natural hard failure (the interrupt pins them)."""
+    return {
+        "stage_error": {"node": "implement", "error": "stale boom"},
+        "escalation": {"node": "verify", "reason": "stage_error", "error": "stale"},
+        "stop_request": "verify",
+        "retry_command": "custom ci",
+        "verify_status": "fail",
+        "review_status": "findings",
+        "test_status": "fail",
+        "merge_outcome": "conflict",
+        "pr_outcome": "created",
+        "conflict": "dirty",
+        "test_findings": ["x"],
+        "review_findings": ["x"],
+        "verify_output": "old CI output",
+        "verify_command": "old ci",
+        "verify_exit": 1,
+        "verify_command_hint": "old ci",
+        "deploy_command_hint": "old deploy",
+        "implement_summary": "old summary",
+        "implement_commit_url": "https://example.invalid/commit",
+        "review_summary": "old review",
+        "test_output": "old test output",
+        "deploy_output": "old deploy output",
+        "deploy_command": "old deploy",
+        "pr_number": 7,
+        "pr_url": "https://example.invalid/pull/7",
+        "pr_description": "old PR body",
+    }
+
+
+# The seeded fields NOTHING in the plan -> gate1 -> implement(top) topology
+# touches before the decision — their survival to the decision is what makes
+# the post-decision sweep prove the DECISION's clear, not the run's.
+_FULL_STALE_SURVIVED = (
+    "verify_output",
+    "verify_command",
+    "test_output",
+    "review_summary",
+    "implement_summary",
+    "conflict",
+    "retry_command",
+    "pr_number",
+    "pr_url",
+)
+
+
+def _cleanup_fullseed_probe(stack, tid: str, config_name: str) -> None:
+    """Best-effort teardown: thread + pin + config (a leaked thread would
+    pollute later modules' issue lists — the mirror-reconcile module in
+    particular counts on its own items)."""
+    client = stack.client
+    try:
+        client.delete(f"{STACK}/threads/{tid}")
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+    for namespace, key in [
+        (PINS_NS, tid),
+        (["pipeline", "configs"], config_name),
+    ]:
+        try:
+            client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": namespace, "key": key}
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+def _start_fullseed(stack, name: str) -> tuple[str, str, str]:
+    """Seed the full stale set through the run input and drive the thread to
+    the gate1 pause. Returns ``(tid, branch, old_worktree)``."""
+    config = _pipeline_config(stack, name)
+    tid = stack.create_thread()
+    branch = issue_branch_name("", ISSUE, tid)
+    stack.start(tid, ISSUE, config_name=name, config=config, extra_input=_full_stale_seed())
+    assert stack.interrupt_kind(tid) == "gate1"
+    before = stack.values(tid)
+    seed = _full_stale_seed()
+    for field in _FULL_STALE_SURVIVED:
+        assert before[field] == seed[field], (
+            f"{field} did not survive the run to the decision: {before.get(field)!r}"
+        )
+    old_wt = before["worktree"]
+    assert old_wt and branch
+    return tid, branch, old_wt
+
+
+@pytest.mark.browser
+def test_done_clears_a_fully_seeded_stale_state(stack, page):
+    """Issue #17's FULL contract through the real stack — mark done: the
+    ENTIRE 26-field stale set (seeded as the previous round's residue)
+    survives the hard failure to the escalation and the done DECISION clears
+    every field through the real checkpoint machinery — and the issue page
+    RENDERS complete: the "Pipeline complete." banner shows and NO node card
+    carries the red "failed" treatment (its only source, ``stage_error``, is
+    cleared). The branch is retained; the worktree goes."""
+    name = "it-terminal-done-fullseed"
+    tid, branch, old_wt = _start_fullseed(stack, name)
+    try:
+        _arm_hard_failure(stack, tid)
+        stack.resume(tid, {"action": "done"})
+        assert stack.interrupt_kind(tid) is None
+        after = stack.values(tid)
+        for field in TERMINAL_CLEAN_STATE_FIELDS:
+            assert after.get(field) is None, field
+        assert after["status"] == "done"
+        assert after["escalation_choice"] == "done"
+        assert after["completed_at"], "the done decision did not record completed_at"
+        ms = stack.mock_state()
+        assert old_wt in ms["removed_worktrees"]
+        assert after["worktree"] is None
+        assert branch in ms["branches"]
+        assert branch not in ms["removed_branches"]
+        done_events = [e for e in after["timeline"] if e["node"] == "done"]
+        assert done_events and done_events[-1]["delta"]["status"] == "done"
+        # The RENDERS-complete contract: the banner shows, no node card keeps
+        # the red "failed" badge (exact-text: the badge is its only source).
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.get_by_text("Pipeline complete.").first.wait_for(
+            state="visible", timeout=20_000
+        )
+        assert page.get_by_text("failed", exact=True).count() == 0
+    finally:
+        _cleanup_fullseed_probe(stack, tid, name)
+
+
+@pytest.mark.browser
+def test_cancel_clears_a_fully_seeded_stale_state(stack, page):
+    """Issue #17's FULL contract through the real stack — cancel: the same
+    full-seed sweep, while the cancel's disposal behavior is unchanged: every
+    session force-stopped FIRST, the worktree AND the branch family gone, the
+    close outcomes on the timeline — and the issue page RENDERS closed: the
+    cancelled banner shows, no red "failed" badge survives.
+
+    The PR-close ORDERING also rides here: the seeded ``pr_number`` with NO
+    ``pipeline/github`` config on this stack shape — the close attempt fails
+    loudly ("failed"), never skips ("none", the wrong-order signature: the
+    clear riding BEFORE the close would have left ``pr_number`` empty when
+    ``_close_open_pr`` read it)."""
+    name = "it-terminal-cancel-fullseed"
+    tid, branch, old_wt = _start_fullseed(stack, name)
+    try:
+        before = stack.values(tid)
+        plan_session = before["sessions"]["plan"]
+        assert plan_session
+        _arm_hard_failure(stack, tid)
+        stack.resume(tid, {"action": "cancel"})
+        after = stack.values(tid)
+        for field in TERMINAL_CLEAN_STATE_FIELDS:
+            assert after.get(field) is None, field
+        assert after["status"] == "cancelled"
+        assert after["escalation_choice"] == "cancel"
+        assert after["completed_at"], "the cancel decision did not record completed_at"
+        ms = stack.mock_state()
+        assert plan_session in ms["interrupts"]
+        assert old_wt in ms["removed_worktrees"]
+        assert after["worktree"] is None
+        assert branch in ms["removed_branches"]
+        assert branch not in ms["remote_branches"]
+        esc = [e for e in after["timeline"] if e["node"] == "escalated"]
+        assert esc, "the cancel must record an 'escalated' timeline event"
+        delta = esc[-1]["delta"]
+        assert delta["status"] == "cancelled"
+        assert "worktrees" in delta and delta["worktrees"] != "none"
+        assert "branches" in delta and delta["branches"] != "none"
+        assert delta["pr"] == "failed", (
+            f"pr={delta.get('pr')!r} — 'none' would prove the close read a "
+            "PRE-cleared pr_number (the clear must ride the returned dict)"
+        )
+        assert after["timeline"], "the history must survive the terminal decision"
+        # The RENDERS-closed contract: the cancelled banner shows, no node
+        # card keeps the red "failed" badge.
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.get_by_text("Issue cancelled", exact=False).first.wait_for(
+            state="visible", timeout=20_000
+        )
+        assert page.get_by_text("failed", exact=True).count() == 0
+    finally:
+        _cleanup_fullseed_probe(stack, tid, name)
 
 
 # --------------------------------------------------------------------------
