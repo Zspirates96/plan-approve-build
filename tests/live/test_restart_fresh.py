@@ -342,3 +342,55 @@ def test_restart_clears_the_failed_nodes_state(stack):
     # the running highlight is gone and the implement panel reads clean).
     assert stack.interrupt_kind(tid) == "gate1"
     assert stack.state(tid)["next"] == ["gate1"]
+
+
+def test_restart_then_the_failed_node_runs_clean(stack):
+    """Issue #16's outcome, FUNCTIONAL (not just cosmetic): the clean state is
+    not only that the stale fields read empty — the RESTARTED run proves it by
+    walking the first lap THROUGH the previously failed node: implement re-runs
+    in a brand-new session (the hard failure never even registered one) and the
+    run reaches the NEXT gate with the failure state STILL clear. This is the
+    over-clearing guard on the restart's reset dictionary: nothing the re-run
+    lap needs is taken with the stale state."""
+    name = "it-restart-run-through"
+    config = stack.put_config(
+        name,
+        [
+            PLAN_STAGE,
+            GATE1,
+            {"id": "implement", "kind": "implement"},
+            {"id": "gate2", "kind": "gate"},
+        ],
+    )
+    tid = stack.create_thread()
+    stack.start(tid, ISSUE, config_name=name, config=config)
+    assert stack.interrupt_kind(tid) == "gate1"
+
+    # Arm the hard failure: the implement agent explodes -> the work wrapper
+    # escalates with stage_error set (the dashboard's red/failed treatment).
+    stack.mock_fail(prompts=1)
+    stack.resume(tid, {"action": "approve", "note": None})
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert state["interrupts"][0]["value"]["node"] == "implement"
+    values = state["values"]
+    assert values["stage_error"] and values["stage_error"]["node"] == "implement"
+    # The hard failure lands BEFORE the stage session registers: the failed
+    # node's session key is absent from the map.
+    assert "implement" not in values["sessions"]
+
+    stack.resume(tid, {"action": "restart"})
+    assert stack.interrupt_kind(tid) == "gate1"
+    assert stack.values(tid)["stage_error"] is None
+
+    # The restarted run's first lap RUNS the previously failed node — a
+    # brand-new session, its prompt recorded by the mock — and reaches the
+    # next gate with the failure state STILL clear.
+    stack.resume(tid, {"action": "approve", "note": None})
+    after = stack.values(tid)
+    assert stack.interrupt_kind(tid) == "gate2"
+    assert after["stage_error"] is None
+    implement_session = after["sessions"]["implement"]
+    assert implement_session, "the re-run lap must run the failed node again"
+    prompts = stack.mock_state()["sessions"][implement_session]["prompts"]
+    assert len(prompts) == 1
