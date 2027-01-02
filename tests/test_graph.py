@@ -823,6 +823,43 @@ def _commands(mock) -> list[str]:
     return [s["command"] for s in mock.shells.values()]
 
 
+def test_escalation_restart_side_effects_run_after_the_interrupt():
+    """The display window's mechanism, pinned (issue #14).
+
+    The escalation node is SIDE-EFFECT FREE before the interrupt — a resume
+    replay stops at the checkpointed interrupt — and the restart's side
+    effects (force-stop every session, then the in-place workspace reset)
+    run AFTER the decision arrives, exactly once. That ordering is what
+    keeps the state endpoint serving the PRE-decision checkpoint (the
+    escalated status + the pending escalation interrupt) while the resuming
+    run works: the thread page's "decision executing" phase exists because
+    the decision has been made but the node has not RETURNED yet. Moving the
+    side effects before the interrupt would checkpoint the decision earlier
+    and change the replay semantics the issue-36 recovery machinery depends
+    on — this pin fails loudly if that happens."""
+    graph, cfg, mock, gh = _new_graph("esc-side-effects-after")
+    graph.invoke(_initial(), cfg)
+    paused = graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    assert paused["__interrupt__"][0].value["kind"] == "escalation"
+    plan_session = paused["sessions"]["plan"]
+
+    # BEFORE the decision: no restart side effect ran. The node is
+    # side-effect free before the interrupt — the plan session was NOT
+    # force-stopped and NO workspace reset happened (so the checkpoint still
+    # carries the pending interrupt and the pre-decision status).
+    assert plan_session not in mock.interrupts
+    assert not any(c.startswith("git reset --hard") for c in _commands(mock))
+
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"  # re-paused
+
+    # AFTER the decision: the side effects ran EXACTLY once — the plan
+    # session was force-stopped once and the workspace was reset once (no
+    # double execution across the resume).
+    assert mock.interrupts.count(plan_session) == 1
+    assert sum(1 for c in _commands(mock) if c.startswith("git reset --hard")) == 1
+
+
 def test_escalation_restart_after_reject_starts_fresh():
     """A gate reject RESUMED the plan session with the note; a restart after
     it still starts fresh: a brand-new session with the full template and

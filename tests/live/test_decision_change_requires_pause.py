@@ -562,9 +562,13 @@ def test_decision_banner_mobile_360(page, stack, _client, cleanup):
             )
             assert scroll["w"] <= scroll["c"] + 1, f"horizontal page scroll: {scroll}"
 
-            # The toggle is visible and a comfortable touch target.
+            # The toggle is visible and a comfortable touch target. AUTO-WAIT
+            # for it: the receipt text the wait above matched can come from a
+            # toast or the card note BEFORE the banner's branch switch lands
+            # (the decision-point classification reads the runs endpoint — an
+            # extra round trip), so an immediate is_visible() races the render.
             toggle = page.get_by_role("button", name="Stop queue", exact=True)
-            assert toggle.is_visible(), "the banner's stop/resume toggle must render"
+            toggle.wait_for(state="visible", timeout=20_000)
             height = toggle.evaluate("(el) => el.getBoundingClientRect().height")
             assert height >= 40, f"the toggle must stay a >= 40px touch target: {height}"
 

@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { IconAlertTriangle } from "./icons";
 import { CuratedModelSelect } from "./model-select";
-import { DecisionRegisteredNote, type QueuedDecisionPosition } from "./decision-registered";
+import { DecisionExecutingNote, DecisionRegisteredNote, type QueuedDecisionPosition } from "./decision-registered";
 import type { QueuedDecision } from "@/lib/queue";
 
 interface InterruptPayload {
@@ -40,6 +40,16 @@ interface GateCardProps {
    * while the dispatcher could consume the item; the banner's stop/resume
    * toggle is the protocol's first step). */
   queuedDecision?: (QueuedDecisionPosition & { decision: QueuedDecision }) | null;
+  /** Issue #14 — the EXECUTING phase: the decision was chosen AND the
+   * pipeline is executing it (the dispatcher consumed the queue item / an
+   * immediate stream resumed the thread, and the state still carries the
+   * pre-decision interrupt). The card renders on the NEUTRAL registered-
+   * decision surface and HIDES its controls for the duration — a decision
+   * written during the window could be pruned by the dispatcher (409/
+   * status guard) and lost without a trace. ``action`` names the executing
+   * decision when known (the queue item's payload, else the last action
+   * registered for the thread). */
+  decisionExecuting?: { action: string | null } | null;
   /** The gate DIRECTLY FOLLOWS a pr stage (the pr gate): approve merges the
    * PR (the compiler's merge node), then continues to the gate's next stage.
    * Derived from the pinned topology by the issues page. */
@@ -83,6 +93,7 @@ export function GateCard({
   attempts,
   currentModel,
   queuedDecision = null,
+  decisionExecuting = null,
   mergeOnApprove = false,
   skipIsDeploy = false,
   onDecide,
@@ -98,6 +109,10 @@ export function GateCard({
   );
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Issue #14 — the executing phase: the decision is being executed (a run
+  // is resuming the thread). The card takes the NEUTRAL registered-decision
+  // treatment and hides its controls for the duration.
+  const executing = decisionExecuting !== null;
   // The gate reviews the stage compiled before it; its panel shows that
   // stage's real execution count from state.attempts.
   const subjectAttempts = payload.after ? attempts?.[payload.after] : undefined;
@@ -140,13 +155,13 @@ export function GateCard({
   return (
     <div
       className={`entry-rise rounded-lg border bg-card p-4 ${
-        queuedDecision ? "border-border" : "border-warning/50"
+        queuedDecision || executing ? "border-border" : "border-warning/50"
       }`}
       data-interrupt-id={interruptId}
     >
       <h2
         className={`mb-3 text-sm font-semibold ${
-          queuedDecision ? "text-foreground" : "text-warning"
+          queuedDecision || executing ? "text-foreground" : "text-warning"
         }`}
       >
         Gate: {payload.after ?? payload.kind ?? "approval"}
@@ -155,131 +170,139 @@ export function GateCard({
           : ""}
       </h2>
 
-      {queuedDecision && (
+      {executing ? (
         <div className="mb-3">
-          <DecisionRegisteredNote {...queuedDecision} />
+          <DecisionExecutingNote action={decisionExecuting?.action ?? null} />
         </div>
-      )}
-
-      <div className="space-y-2">
-        <label htmlFor="gate-note" className="block text-xs font-medium text-muted-foreground">
-          Rejection note <span className="text-danger">(required to reject)</span>
-        </label>
-        <textarea
-          id="gate-note"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder="What must the next attempt address?"
-          rows={3}
-          aria-describedby={error ? "gate-note-error" : undefined}
-          className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent"
-        />
-        <div>
-          <label
-            htmlFor="gate-reject-target"
-            className="block text-xs font-medium text-muted-foreground"
-          >
-            Reject destination{" "}
-            <span className="text-danger">(required to reject)</span>
-          </label>
-          <select
-            id="gate-reject-target"
-            value={rejectTarget}
-            onChange={(e) => setRejectTarget(e.target.value)}
-            disabled={busy}
-            className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent disabled:opacity-60"
-          >
-            <option value="">Choose a node…</option>
-            {candidates.map((sid) => (
-              <option key={sid} value={sid}>
-                {sid}
-              </option>
-            ))}
-          </select>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Where the issue goes after a rejection — any stage before this gate.
-          </p>
-        </div>
-        {error && (
-          <p
-            id="gate-note-error"
-            role="alert"
-            className="flex items-center gap-1.5 text-sm text-danger"
-          >
-            <IconAlertTriangle size={14} />
-            {error}
-          </p>
+      ) : (
+        <>
+        {queuedDecision && (
+          <div className="mb-3">
+            <DecisionRegisteredNote {...queuedDecision} />
+          </div>
         )}
-        <div>
-          <label htmlFor="gate-model" className="mb-1 block text-xs font-medium text-muted-foreground">
-            Model for the next stages
+
+        <div className="space-y-2">
+          <label htmlFor="gate-note" className="block text-xs font-medium text-muted-foreground">
+            Rejection note <span className="text-danger">(required to reject)</span>
           </label>
-          <CuratedModelSelect
-            id="gate-model"
-            value={model}
-            onChange={setModel}
-            disabled={busy}
-            currentModel={currentModel}
+          <textarea
+            id="gate-note"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="What must the next attempt address?"
+            rows={3}
+            aria-describedby={error ? "gate-note-error" : undefined}
+            className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent"
           />
-          <p className="mt-1 text-xs text-muted-foreground">
-            Optional: rewrites this issue&apos;s config — the agent stages that
-            run after this gate use it (sessions recreate on a new model).
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => decide("approve")}
-            disabled={busy}
-            title={
-              mergeOnApprove && skipIsDeploy
-                ? "Merge the PR, then run the deploy command on the target server"
-                : mergeOnApprove
-                  ? "Merge the PR, then continue to the next stage"
-                  : undefined
-            }
-            className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
-          >
-            {busy
-              ? "Working…"
-              : mergeOnApprove && skipIsDeploy
-                ? "Approve & deploy"
-                : "Approve"}
-          </button>
-          {payload.skip && (
+          <div>
+            <label
+              htmlFor="gate-reject-target"
+              className="block text-xs font-medium text-muted-foreground"
+            >
+              Reject destination{" "}
+              <span className="text-danger">(required to reject)</span>
+            </label>
+            <select
+              id="gate-reject-target"
+              value={rejectTarget}
+              onChange={(e) => setRejectTarget(e.target.value)}
+              disabled={busy}
+              className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent disabled:opacity-60"
+            >
+              <option value="">Choose a node…</option>
+              {candidates.map((sid) => (
+                <option key={sid} value={sid}>
+                  {sid}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Where the issue goes after a rejection — any stage before this gate.
+            </p>
+          </div>
+          {error && (
+            <p
+              id="gate-note-error"
+              role="alert"
+              className="flex items-center gap-1.5 text-sm text-danger"
+            >
+              <IconAlertTriangle size={14} />
+              {error}
+            </p>
+          )}
+          <div>
+            <label htmlFor="gate-model" className="mb-1 block text-xs font-medium text-muted-foreground">
+              Model for the next stages
+            </label>
+            <CuratedModelSelect
+              id="gate-model"
+              value={model}
+              onChange={setModel}
+              disabled={busy}
+              currentModel={currentModel}
+            />
+            <p className="mt-1 text-xs text-muted-foreground">
+              Optional: rewrites this issue&apos;s config — the agent stages that
+              run after this gate use it (sessions recreate on a new model).
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => decide("skip")}
+              onClick={() => decide("approve")}
               disabled={busy}
               title={
                 mergeOnApprove && skipIsDeploy
-                  ? `Skip ${payload.skip} — merge the PR but don't deploy`
-                  : `Skip ${payload.skip} — jump past it (and its gate) to the next stage`
+                  ? "Merge the PR, then run the deploy command on the target server"
+                  : mergeOnApprove
+                    ? "Merge the PR, then continue to the next stage"
+                    : undefined
               }
               className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
             >
-              {busy ? "Working…" : `Skip ${payload.skip}`}
+              {busy
+                ? "Working…"
+                : mergeOnApprove && skipIsDeploy
+                  ? "Approve & deploy"
+                  : "Approve"}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => decide("reject")}
-            disabled={busy}
-            className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-danger-foreground disabled:opacity-60"
-          >
-            {busy ? "Working…" : "Reject"}
-          </button>
-          <button
-            type="button"
-            onClick={() => decide("escalate")}
-            disabled={busy}
-            title="Hand this issue to the escalation decision point"
-            className="rounded border border-warning/60 px-4 py-1.5 text-sm font-medium text-warning hover:bg-warning/10 disabled:opacity-60"
-          >
-            Escalate
-          </button>
+            {payload.skip && (
+              <button
+                type="button"
+                onClick={() => decide("skip")}
+                disabled={busy}
+                title={
+                  mergeOnApprove && skipIsDeploy
+                    ? `Skip ${payload.skip} — merge the PR but don't deploy`
+                    : `Skip ${payload.skip} — jump past it (and its gate) to the next stage`
+                }
+                className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
+              >
+                {busy ? "Working…" : `Skip ${payload.skip}`}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => decide("reject")}
+              disabled={busy}
+              className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-danger-foreground disabled:opacity-60"
+            >
+              {busy ? "Working…" : "Reject"}
+            </button>
+            <button
+              type="button"
+              onClick={() => decide("escalate")}
+              disabled={busy}
+              title="Hand this issue to the escalation decision point"
+              className="rounded border border-warning/60 px-4 py-1.5 text-sm font-medium text-warning hover:bg-warning/10 disabled:opacity-60"
+            >
+              Escalate
+            </button>
+          </div>
         </div>
-      </div>
+        </>
+      )}
     </div>
   );
 }

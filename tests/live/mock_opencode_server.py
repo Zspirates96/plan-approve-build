@@ -24,7 +24,12 @@ the OpenCode API) drive the tests:
   round 2+ prompts are CONTINUE continuations) contains ``contains``
   AND the prompt being answered is the ``ordinal``-th (1-based) in that
   session. First match wins; no match falls through to
-  ``MockOpenCode.default_respond``.
+  ``MockOpenCode.default_respond``. An optional ``delay_secs`` (float) on
+  a firing rule sleeps that long BEFORE answering — the agent's prompt POST
+  stays in flight for the window, so the stage stays RUNNING while the
+  dashboard inspects it (the shell rule's prompt-shaped twin; the sleep
+  blocks this single-threaded mock for its duration — only script it when
+  nothing else needs the mock during the window).
 - ``POST /_mock/shell`` — ``{"rules": [...]}`` replaces the SHELL
   scripting (what the verify/deploy stages run via ``/api/shell`` and
   ``/api/session/{id}/shell``). A rule is ``{"command_contains": str,
@@ -182,7 +187,17 @@ def build_signal_bus(stack_url: str, redis_url: str | None = None) -> SignalBus:
 
 
 def build_respond(mock: MockOpenCode, rules: list[dict]):
-    """A ``respond`` hook implementing the rule matching (see module doc)."""
+    """A ``respond`` hook implementing the rule matching (see module doc).
+
+    An optional ``delay_secs`` (float) on a firing rule sleeps that long
+    BEFORE answering — the agent's prompt POST stays in flight for the
+    window, so the stage stays RUNNING while the dashboard inspects it (the
+    shell rule's ``delay_secs`` for a stage that runs a command; this is the
+    prompt-shaped twin — e.g. holding a restarted first stage open long
+    enough for the page's poll cycle to observe the running rendering).
+    The sleep blocks this single-threaded mock for its duration — only
+    script it when nothing else needs the mock during the window (the
+    caller owns the mock exclusively)."""
 
     def respond(text: str, session_id: str) -> str:
         sess = mock.sessions.get(session_id, {})
@@ -192,6 +207,9 @@ def build_respond(mock: MockOpenCode, rules: list[dict]):
         for rule in rules:
             needle = rule.get("contains") or ""
             if needle and needle in first and rule.get("ordinal") == ordinal:
+                delay = rule.get("delay_secs")
+                if delay:
+                    time.sleep(float(delay))
                 return rule.get("response", "")
         return mock.default_respond(text, session_id)
 
