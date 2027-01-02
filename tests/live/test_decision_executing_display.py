@@ -31,7 +31,12 @@ from drifting when this gate is closed):
   WITHOUT any manual reload:
   (a) the page shows the executing treatment and NOT "Escalated — your
       call" (the decision is visibly being executed, not lost; the
-      controls are hidden);
+      controls are hidden) — AND the escalation CARD itself carries the
+      executing heading (the banner alone must not carry the phase while
+      the card re-arms: the card's prop wiring is part of the contract),
+      and NO stale "decision registered" panel label rides the window
+      (EXECUTING takes precedence over the receipt — the node panels must
+      read "decision executing");
   (b) the page reaches the running rendering (the first stage's running
       panel) once the delay elapses and the post-decision checkpoint
       lands.
@@ -94,8 +99,13 @@ CONFIG_NAME = "it-decision-executing"
 #   poll cycle to observe the running rendering (without it the stage can
 #   finish inside a single poll interval and the rendering is never seen).
 # The single-threaded mock is exclusive during each window — nothing else
-# needs it (the dashboard polls Aegra, not the mock).
-RESET_DELAY_SECS = 12
+# needs it (the dashboard polls Aegra, not the mock). The window must stay
+# open LONGER than the whole (a) assertion set takes — banner flip + the
+# card-level pins + the panel pin — with headroom for a loaded CI machine
+# (observed: a 12 s window closed mid-assertions under full-suite load and
+# unmounted the card before the controls pin ran). The client's shell
+# timeout defaults to 1800 s, so a ~25 s sleep is far inside it.
+RESET_DELAY_SECS = 25
 RESET_RULE = {
     "command_contains": "git reset --hard",
     "delay_secs": RESET_DELAY_SECS,
@@ -339,8 +349,32 @@ def test_restart_decision_executes_visible_without_manual_reload(page, stack):
         # The decision controls are hidden for the duration (a decision
         # written during the window could be pruned by the dispatcher and
         # lost without a trace).
-        assert page.get_by_role("button", name="Restart pipeline", exact=True).count() == 0, (
+        assert page.get_by_role(
+            "button", name="Restart pipeline", exact=True
+        ).count() == 0, (
             "the decision controls must be hidden while the decision executes"
+        )
+        # The CARD-level executing treatment — the glitch's named surface:
+        # the escalation card ITSELF must render the neutral executing
+        # heading. The banner alone must not carry the phase while the card
+        # re-arms — that is the reported regression's exact shape (and the
+        # prop wiring that feeds the card is part of the contract: the card
+        # component renders the treatment only when it RECEIVES the phase).
+        page.wait_for_selector("text=Escalation decision executing", timeout=8_000)
+        # EXECUTING takes precedence over the registered receipt: the node
+        # panels' decision label must read "decision executing", never a
+        # stale "decision registered" — the receipt died with the queue item
+        # exactly once already (the glitch); the executing phase must not
+        # resurrect it beside itself (the banner effect's EXECUTING branch
+        # must clear the receipt state, not only set its own). Scoped to the
+        # panel summaries: the decide() success TOAST ("Decision registered:
+        # <action>") lives in the notifications region and auto-dismisses
+        # after 6 s — it must not interfere with this pin.
+        assert page.locator(
+            "details[id^='panel-'] summary:has-text('decision registered')"
+        ).count() == 0, (
+            "a stale 'decision registered' panel label rode the executing "
+            "window (EXECUTING must take precedence over the receipt)"
         )
 
         # (b) Still NO reload: once the delay elapses and the post-decision
