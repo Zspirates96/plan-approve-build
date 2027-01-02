@@ -768,7 +768,23 @@ and accepts:
   issue-creation load-table sync guard — empty `sessions` AND empty
   `stage_models` — re-arms and the restarted pipeline re-syncs the holder
   table on its first agent run; [§8](#auto-model-resolution)) and
-  **`retry_command`**). The **workspace resets IN PLACE**
+  **`retry_command`**. Issue #16 extends the reset to the per-stage
+  FAILURE and EVIDENCE state: **`stage_error`** (the dashboard's red/failed
+  node treatment), the consumed **`escalation`** / **`stop_request`**
+  context, the routing/status markers (`verify_status` / `review_status` /
+  `test_status` / `merge_outcome` / `pr_outcome` / `conflict`), the findings
+  lists (`test_findings` / `review_findings`), the outputs + command
+  evidence + reported command hints (`verify_output` / `verify_command` /
+  `verify_exit` / `verify_command_hint` / `deploy_command_hint` /
+  `implement_summary` / `implement_commit_url` / `review_summary` /
+  `test_output` / `deploy_output` / `deploy_command`) and the PR references
+  (`pr_number` / `pr_url` / `pr_description`) — so a restarted issue renders
+  **as if freshly created**: no stale red highlight on the node that
+  escalated before the restart, no stale outputs (the run HISTORY —
+  `timeline` / `stage_history` / `node_runs` — is kept). `continue`
+  deliberately keeps these fields: the red while the retried node runs is
+  accurate information about the node being retried, and its success clears
+  `stage_error` via the work wrapper. The **workspace resets IN PLACE**
   (`reset_issue_workspace`): EVERY OpenCode session is force-stopped first
   (`interrupt_all_sessions` — the old agents are about to be orphaned), then
   origin is fetched and the CURRENT branch + worktree are hard-reset to the

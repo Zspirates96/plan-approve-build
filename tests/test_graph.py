@@ -735,6 +735,153 @@ def test_escalation_restart_resets_the_pipeline():
     assert result["attempts"]["plan"] == 1
 
 
+def test_escalation_restart_clears_the_stale_stage_state():
+    """Issue #16's clean-state contract: a restart resets the PER-STAGE state
+    too — the failure state (``stage_error``, the dashboard's red/failed node
+    treatment), the consumed escalation/stop context, the routing/status
+    markers, the findings lists, the command hints and the outputs/evidence/
+    PR references. Seeded here at the escalation pause (the same precedent as
+    the attempts seed above) — none of these fields is written by the
+    restarted run's first lap, so they only go clean when the RESTART itself
+    clears them: the restarted issue renders as if freshly created."""
+    graph, cfg, mock, gh = _new_graph("esc-restart-clean")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    # The stale per-stage state of the run that escalated BEFORE the restart.
+    graph.update_state(
+        cfg,
+        {
+            "stage_error": {"node": "implement", "error": "boom"},
+            "escalation": {
+                "node": "implement",
+                "reason": "stage_error",
+                "error": "boom",
+            },
+            "stop_request": "implement",
+            "verify_status": "fail",
+            "review_status": "findings",
+            "test_status": "fail",
+            "merge_outcome": "conflict",
+            "pr_outcome": "created",
+            "conflict": "dirty",
+            "test_findings": ["x"],
+            "review_findings": ["x"],
+            "verify_output": "old CI output",
+            "verify_command": "old ci",
+            "verify_exit": 1,
+            "verify_command_hint": "old ci",
+            "deploy_command_hint": "old deploy",
+            "implement_summary": "old summary",
+            "implement_commit_url": "https://example.invalid/commit",
+            "review_summary": "old review",
+            "test_output": "old test output",
+            "deploy_output": "old deploy output",
+            "deploy_command": "old deploy",
+            "pr_number": 7,
+            "pr_url": "https://example.invalid/pull/7",
+            "pr_description": "old PR body",
+        },
+    )
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    # The restarted run re-paused at gate1 ...
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    # ... with the ENTIRE seeded stale state cleared ...
+    for field in (
+        "stage_error",
+        "escalation",
+        "stop_request",
+        "verify_status",
+        "review_status",
+        "test_status",
+        "merge_outcome",
+        "pr_outcome",
+        "conflict",
+        "test_findings",
+        "review_findings",
+        "verify_output",
+        "verify_command",
+        "verify_exit",
+        "verify_command_hint",
+        "deploy_command_hint",
+        "implement_summary",
+        "implement_commit_url",
+        "review_summary",
+        "test_output",
+        "deploy_output",
+        "deploy_command",
+        "pr_number",
+        "pr_url",
+        "pr_description",
+    ):
+        assert result[field] is None, field
+    # ... the attempt counters restart (the fresh plan run is attempt 1) ...
+    assert result["attempts"]["plan"] == 1
+    # ... and the restart's "escalated" event rides the timeline.
+    esc = [t for t in result["timeline"] if t["node"] == "escalated"]
+    assert esc
+
+
+def test_escalation_restart_after_a_hard_failure_renders_clean():
+    """The reported bug, end to end (issue #16): the implement stage fails
+    hard -> ``stage_error`` + the escalation interrupt name it -> the
+    dashboard shows the node's red/failed treatment + error text. A restart
+    must leave NO failure state behind: the resumed run starts from the FIRST
+    stage in a brand-new session (the red disappears with the field, so the
+    previously failed node renders like a fresh issue's)."""
+    graph, cfg, mock, gh = _full_graph("esc-restart-hard-fail")
+    graph.invoke(_initial(), cfg)  # gate1
+    s1 = graph.get_state(cfg).values["sessions"]["plan"]
+    mock.fail_prompts_remaining = 1  # the implement agent explodes -> stage_error
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    # The pre-restart failure state: the red highlight's source (the
+    # dashboard derives the failed treatment from stage_error alone).
+    assert result["stage_error"]["node"] == "implement"
+    assert result["escalation"]["node"] == "implement"
+
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    # Clean state: NO failure marker survives the restart.
+    assert result["stage_error"] is None
+    assert result["escalation"] is None
+    # ... the run re-paused at gate1 after re-running the FIRST stage in a
+    # brand-new session with the full template (never a continuation).
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    s2 = result["sessions"]["plan"]
+    assert s2 != s1
+    prompts = mock.prompts_for(s2)
+    assert len(prompts) == 1
+    assert "PLANNING stage" in prompts[0]
+    # The implement stage has NOT re-run yet (the restarted run pauses at
+    # gate1 BEFORE it): its session key is absent from the fresh map.
+    assert "implement" not in result["sessions"]
+
+
+def test_escalation_continue_keeps_the_failure_state():
+    """The restart/continue split, pinned (issue #16): CONTINUE must NOT
+    clear the failure state — the red treatment while the retried node runs
+    is ACCURATE information about the node being retried, and the successful
+    re-run clears ``stage_error`` via the work wrapper (pinned by
+    ``test_stage_error_escalates_and_continue_retries``). RESTART is the only
+    decision that clears it (the seed-and-clear test above)."""
+    graph, cfg, mock, gh = _new_graph("esc-continue-keeps-error")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    # The failure state a work-node escalation carries, seeded at the
+    # decision pause (the same precedent as the attempts seed).
+    graph.update_state(
+        cfg, {"stage_error": {"node": "implement", "error": "boom"}}
+    )
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    # A gate escalation's continue returns to the gate (re-pause) — and the
+    # seeded failure state SURVIVES the decision untouched: only the retried
+    # node's success clears it.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["stage_error"] == {"node": "implement", "error": "boom"}
+
+
 def test_escalation_restart_with_rewritten_issue():
     graph, cfg, mock, gh = _new_graph("esc-rewrite")
     graph.invoke(_initial(), cfg)
@@ -7233,7 +7380,9 @@ def test_escalation_restart_clears_stale_retry_command():
     """Restart is a full reset: a retry command left over from a FAILED shell
     retry (the failure deliberately keeps it) must not leak into the
     restarted pipeline — its deploy runs the agent-reported command, not the
-    stale override."""
+    stale override. The reported command itself (the previous run's agent
+    output) goes too: a fresh start carries NO hint until the restarted run's
+    reporting stage re-reports one (issue #16's clean-state contract)."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -7255,9 +7404,9 @@ def test_escalation_restart_clears_stale_retry_command():
         return mock.default_shell(cmd, cwd)
 
     mock.shell_handler = handler
-    # No pr stage in this config: seed the command the pr agent reports.
-    # (Restart clears ``retry_command`` but NOT the hint — the reported
-    # command is a repo property the restarted pipeline keeps.)
+    # No pr stage in this config: seed the command the pr agent reports —
+    # the first lap runs it; the restarted pipeline's clean start carries NO
+    # hint (restart clears it too), so the test re-seeds it after the restart.
     g.invoke({**_initial(), "deploy_command_hint": "make deploy"}, cfg)
     _stop_via_update_state(g, cfg, "deploy")
 
@@ -7277,12 +7426,17 @@ def test_escalation_restart_clears_stale_retry_command():
     assert intr["node"] == "deploy"
     assert result["retry_command"] == "custom ci"  # survived the failure
 
-    # Restart: full reset — the stale override must not ride along.
+    # Restart: full reset — the stale override must not ride along, and the
+    # previous run's reported command goes with it (the clean-state
+    # contract: a fresh issue carries no hint).
     result = g.invoke(Command(resume={"action": "restart"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["retry_command"] is None
+    assert result["deploy_command_hint"] is None
 
-    # The restarted deploy runs the REPORTED command, not the stale one.
+    # The restarted deploy needs a reported command again (this config has
+    # no pr stage to re-report one): seed it like a fresh start would get it.
+    g.update_state(cfg, {"deploy_command_hint": "make deploy"})
     result = g.invoke(_approve(), cfg)
     assert result["deploy_command"] == "make deploy"
     assert result["status"] == "done"

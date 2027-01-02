@@ -35,6 +35,16 @@ The decision arrives as ``Command(resume=...)``:
   gate, feedback, attempts, **sessions** reset (the store-side session
   tracking is wiped too — ``clear_tracked_sessions``: a retry adopts the old
   session from it, so the trail must go for a genuinely fresh start). The
+  CLEAN-STATE reset (issue #16) clears the per-stage FAILURE and EVIDENCE
+  state too: ``stage_error`` (the dashboard's red/failed node treatment),
+  the consumed ``escalation`` / ``stop_request`` context, the routing/status
+  markers (verify/review/test status, merge/pr outcome, conflict), the
+  findings lists, the outputs + command evidence + reported command hints
+  and the PR references — a restarted issue renders AS IF FRESHLY CREATED
+  (no stale red highlight, no stale outputs). ``continue`` deliberately
+  KEEPS them: the red while the retried node runs is accurate information
+  about the node being retried, and its success clears ``stage_error`` via
+  the work wrapper. The
   workspace resets IN PLACE (``reset_issue_workspace``): every
   OpenCode session is force-stopped first, then origin is fetched and the
   CURRENT branch + worktree are hard-reset to the start ref (base → target →
@@ -319,6 +329,71 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                     # and falls back to the configured pin until the first
                     # stage resolves, so the display stays sensible.
                     "stage_models": {},
+                    # -- the CLEAN-STATE reset (issue #16): a restarted issue
+                    # must render AS IF FRESHLY CREATED. The dashboard's red
+                    # "failed" node treatment derives from ``stage_error``
+                    # alone — the pre-restart run's failure goes with the
+                    # restart (continue deliberately KEEPS it: the red while
+                    # the retried node runs is accurate info about that node,
+                    # and its success clears the field via the work wrapper).
+                    "stage_error": None,
+                    # The consumed decision context: the escalation the
+                    # restart just consumed must not steer a LATER repair —
+                    # the queue worker's zombie-thread repair prefers
+                    # ``escalation.node`` / ``stage_error.node`` as its
+                    # as_node target, and a crashed post-restart run would
+                    # be repaired against the OLD pre-restart failure node.
+                    # Every escalation path writes a fresh context when it
+                    # escalates, and the dashboard derives its highlight from
+                    # the live interrupt — never from this field.
+                    "escalation": None,
+                    # Belt-and-braces: a stop that raced past its target
+                    # stage must not ride into the restarted run (the work
+                    # wrapper clears it on its next successful node — a
+                    # restart should not inherit it at all).
+                    "stop_request": None,
+                    # Stale routing/status markers (the compiler's routers and
+                    # the panels read them): none of the old run's outcomes
+                    # survives a fresh start. ``conflict`` also renders the
+                    # pr panel's warning banner; the findings lists
+                    # distinguish "not run yet" (None) from "clean" ([]) — a
+                    # freshly created issue has run neither.
+                    "verify_status": None,
+                    "review_status": None,
+                    "test_status": None,
+                    "merge_outcome": None,
+                    "pr_outcome": None,
+                    "conflict": None,
+                    "test_findings": None,
+                    "review_findings": None,
+                    # Stale per-stage outputs + evidence (the node card's live
+                    # fields): the old run's CI output, command evidence,
+                    # summaries and PR references are discarded-run metadata —
+                    # the restart force-resets the branch to the start ref, so
+                    # the old PR reference goes with it (the panel reads "(no
+                    # PR yet)" like a fresh issue; the pr stage always re-runs
+                    # — and re-records the number — before the merge node can
+                    # read it). The command HINTS are the previous run's
+                    # agents' reports: a fresh issue carries none, and the
+                    # restarted run's agent stages re-report them before the
+                    # shell stages run (exactly why ``retry_command`` goes
+                    # above). The run HISTORY (``stage_history`` /
+                    # ``node_runs`` / ``timeline``) deliberately SURVIVES: it
+                    # is the repo's durable record across every decision.
+                    "verify_output": None,
+                    "verify_command": None,
+                    "verify_exit": None,
+                    "verify_command_hint": None,
+                    "deploy_command_hint": None,
+                    "implement_summary": None,
+                    "implement_commit_url": None,
+                    "review_summary": None,
+                    "test_output": None,
+                    "deploy_output": None,
+                    "deploy_command": None,
+                    "pr_number": None,
+                    "pr_url": None,
+                    "pr_description": None,
                 }
             )
             # The workspace resets IN PLACE (the branch + dev worktree

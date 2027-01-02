@@ -228,3 +228,169 @@ def test_restart_removes_the_test_worktree_too(stack):
     esc = _escalated_events(after)
     assert "dev reset" in esc[-1]["delta"]["workspace"]
     assert "test worktree removed" in esc[-1]["delta"]["workspace"]
+
+
+def test_restart_clears_the_failed_nodes_state(stack):
+    """Issue #16, through the REAL stack: the implement stage fails hard (the
+    dashboard's red/failed node treatment) -> the EDIT-ISSUE restart shape
+    (issue/title/repo on the decision — the second dashboard restart path)
+    clears the failure state and every stale per-stage marker, so the
+    restarted issue renders AS IF FRESHLY CREATED: no stale red highlight, no
+    stale outputs. The plan stage gets a brand-new session with the full
+    template, the branch + dev worktree survive the in-place reset, the
+    timeline records the restart, and the run re-pauses at the FIRST gate
+    (the pending task names the paused node — the previously failed node's
+    panel is clean again)."""
+    name = "it-restart-clean-state"
+    config = stack.put_config(
+        name,
+        [
+            PLAN_STAGE,
+            GATE1,
+            {"id": "implement", "kind": "implement"},
+            {"id": "gate2", "kind": "gate"},
+        ],
+    )
+    tid = stack.create_thread()
+    stack.start(tid, ISSUE, config_name=name, config=config)
+    assert stack.interrupt_kind(tid) == "gate1"
+    before = stack.values(tid)
+    s1 = before["sessions"]["plan"]
+    old_wt, branch = before["worktree"], before["branch"]
+    assert s1 and old_wt and branch
+
+    # Arm the hard failure: the implement agent's prompt dies like a crashed
+    # OpenCode server -> the work wrapper escalates with stage_error set.
+    stack.mock_fail(prompts=1)
+    stack.resume(tid, {"action": "approve", "note": None})
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    intr = state["interrupts"][0]["value"]
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    values = state["values"]
+    assert values["stage_error"] and values["stage_error"]["node"] == "implement"
+    assert values["escalation"] and values["escalation"]["node"] == "implement"
+
+    # The EDIT-ISSUE restart decision (the second dashboard path): the
+    # rewritten issue/title/repo ride the decision.
+    stack.resume(
+        tid,
+        {
+            "action": "restart",
+            "issue": ISSUE,
+            "title": "Rate limiting (edited)",
+            "repo": "demo",
+        },
+    )
+    after = stack.values(tid)
+    # CLEAN STATE: the failure markers AND every stale per-stage marker are
+    # cleared — the node card loses its red border/badge/error text.
+    for field in (
+        "stage_error",
+        "escalation",
+        "stop_request",
+        "verify_status",
+        "review_status",
+        "test_status",
+        "merge_outcome",
+        "pr_outcome",
+        "conflict",
+        "test_findings",
+        "review_findings",
+        "verify_output",
+        "verify_command",
+        "verify_exit",
+        "verify_command_hint",
+        "deploy_command_hint",
+        "implement_summary",
+        "implement_commit_url",
+        "review_summary",
+        "test_output",
+        "deploy_output",
+        "deploy_command",
+        "pr_number",
+        "pr_url",
+        "pr_description",
+    ):
+        assert after.get(field) is None, field
+
+    # The plan stage re-ran in a BRAND-NEW session with the full template —
+    # the old session received nothing more.
+    s2 = after["sessions"]["plan"]
+    assert s2 != s1
+    sessions = stack.mock_state()["sessions"]
+    assert len(sessions[s1]["prompts"]) == 1
+    fresh = sessions[s2]["prompts"]
+    assert len(fresh) == 1
+    assert "PLANNING stage" in fresh[0]
+    assert "You are being re-run" not in fresh[0]
+
+    # The in-place reset contract survives: the branch + dev worktree STAND.
+    ms = stack.mock_state()
+    assert old_wt not in ms["removed_worktrees"]
+    assert branch not in ms["removed_branches"]
+    assert after["branch"] == branch
+    assert after["worktree"] == old_wt
+
+    # The restart recorded its "escalated" event ...
+    esc = _escalated_events(after)
+    assert esc, "the restart must record an 'escalated' timeline event"
+
+    # ... and the run re-paused at the FIRST gate: the pending task names the
+    # paused node (the pipeline walked the first lap from the first stage —
+    # the running highlight is gone and the implement panel reads clean).
+    assert stack.interrupt_kind(tid) == "gate1"
+    assert stack.state(tid)["next"] == ["gate1"]
+
+
+def test_restart_then_the_failed_node_runs_clean(stack):
+    """Issue #16's outcome, FUNCTIONAL (not just cosmetic): the clean state is
+    not only that the stale fields read empty — the RESTARTED run proves it by
+    walking the first lap THROUGH the previously failed node: implement re-runs
+    in a brand-new session (the hard failure never even registered one) and the
+    run reaches the NEXT gate with the failure state STILL clear. This is the
+    over-clearing guard on the restart's reset dictionary: nothing the re-run
+    lap needs is taken with the stale state."""
+    name = "it-restart-run-through"
+    config = stack.put_config(
+        name,
+        [
+            PLAN_STAGE,
+            GATE1,
+            {"id": "implement", "kind": "implement"},
+            {"id": "gate2", "kind": "gate"},
+        ],
+    )
+    tid = stack.create_thread()
+    stack.start(tid, ISSUE, config_name=name, config=config)
+    assert stack.interrupt_kind(tid) == "gate1"
+
+    # Arm the hard failure: the implement agent explodes -> the work wrapper
+    # escalates with stage_error set (the dashboard's red/failed treatment).
+    stack.mock_fail(prompts=1)
+    stack.resume(tid, {"action": "approve", "note": None})
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert state["interrupts"][0]["value"]["node"] == "implement"
+    values = state["values"]
+    assert values["stage_error"] and values["stage_error"]["node"] == "implement"
+    # The hard failure lands BEFORE the stage session registers: the failed
+    # node's session key is absent from the map.
+    assert "implement" not in values["sessions"]
+
+    stack.resume(tid, {"action": "restart"})
+    assert stack.interrupt_kind(tid) == "gate1"
+    assert stack.values(tid)["stage_error"] is None
+
+    # The restarted run's first lap RUNS the previously failed node — a
+    # brand-new session, its prompt recorded by the mock — and reaches the
+    # next gate with the failure state STILL clear.
+    stack.resume(tid, {"action": "approve", "note": None})
+    after = stack.values(tid)
+    assert stack.interrupt_kind(tid) == "gate2"
+    assert after["stage_error"] is None
+    implement_session = after["sessions"]["implement"]
+    assert implement_session, "the re-run lap must run the failed node again"
+    prompts = stack.mock_state()["sessions"][implement_session]["prompts"]
+    assert len(prompts) == 1
