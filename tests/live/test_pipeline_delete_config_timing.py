@@ -1,17 +1,21 @@
 """LIVE integration tests — the pipeline page's delete-config flow records
-``completed_at`` (issue #35's terminal-writer invariant, review fix bd8c9a7).
+``completed_at`` (issue #35's terminal-writer invariant, review fix bd8c9a7)
+and CLEARS the terminal clean-state set (issue #17).
 
 Deleting a config CANCELS every live thread pinned to it — one of the
 dashboard's terminal-status writers OUTSIDE the graph (it writes
 ``{status: "cancelled"}`` straight to the thread state, bypassing the graph).
 The metadata change's invariant: EVERY writer of a terminal status records
 WHEN it happened, or the issue's "time taken" silently disappears on that
-path. This module proves the fix end to end through the real UI: a draft
-thread pinned to the config (no runs — the cancel branch, not the frozen
-delete branch) is cancelled WITH a parseable ``completed_at``, the config
-and its pin are removed, and the thread's detail page renders the completion
-line (the "took" half of the timing cell — without completed_at it would
-show "started X ago" forever).
+path. Issue #17 extends the same path's contract: the cancel write ALSO
+clears the per-stage failure/evidence set (the seeded stale state below), so
+the cancelled issue renders as CLOSED, never as its last run. This module
+proves both end to end through the real UI: a draft thread pinned to the
+config (no runs — the cancel branch, not the frozen delete branch) carrying
+seeded stale per-stage state is cancelled WITH a parseable ``completed_at``
+AND the whole cleared set, the config and its pin are removed, and the
+thread's detail page renders the completion line (the "took" half of the
+timing cell — without completed_at it would show "started X ago" forever).
 
 (The FROZEN branch — a thread paused at an interrupt — DELETES the thread
 instead of writing a terminal status: nothing to record there; pre-existing
@@ -41,6 +45,9 @@ import httpx
 import pytest
 
 from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+from tests.live.test_terminal_clean_state import (  # noqa: E402
+    TERMINAL_CLEAN_STATE_FIELDS,
+)
 
 pytestmark = pytest.mark.browser
 
@@ -49,6 +56,47 @@ DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
 CONFIG_NAME = "it-delete-cancel-timing"
 TITLE = "IT delete-config cancel"
+
+# The stale per-stage state seeded on the pinned thread (issue #17): what
+# the cancel-on-config-delete write must CLEAR alongside the terminal
+# metadata — a cancelled issue renders as CLOSED, never as its last run.
+# The field list mirrors the backend constant (the unit suite's drift pin
+# keeps the sets equal); the values are realistic per-stage residue.
+_STALE_SEED = {
+    "stage_error": {"node": "implement", "error": "boom"},
+    "escalation": {
+        "node": "implement",
+        "reason": "stage_error",
+        "error": "boom",
+    },
+    "stop_request": "implement",
+    "retry_command": "custom ci",
+    "verify_status": "fail",
+    "review_status": "findings",
+    "test_status": "fail",
+    "merge_outcome": "conflict",
+    "pr_outcome": "created",
+    "conflict": "dirty",
+    "test_findings": ["x"],
+    "review_findings": ["x"],
+    "verify_output": "old CI output",
+    "verify_command": "old ci",
+    "verify_exit": 1,
+    "verify_command_hint": "old ci",
+    "deploy_command_hint": "old deploy",
+    "implement_summary": "old summary",
+    "implement_commit_url": "https://example.invalid/commit",
+    "review_summary": "old review",
+    "test_output": "old test output",
+    "deploy_output": "old deploy output",
+    "deploy_command": "old deploy",
+    "pr_number": 7,
+    "pr_url": "https://example.invalid/pull/7",
+    "pr_description": "old PR body",
+}
+assert set(_STALE_SEED) == set(TERMINAL_CLEAN_STATE_FIELDS), (
+    "the seed must cover the terminal clean-state set exactly"
+)
 
 
 @pytest.fixture(scope="module")
@@ -94,6 +142,9 @@ def seeded(_client: httpx.Client) -> dict:
                 "round": 0,
                 "status": "draft",
                 "started_at": started,
+                # The stale per-stage state (issue #17): the cancel write
+                # must clear it alongside the terminal metadata.
+                **_STALE_SEED,
             }
         },
     )
@@ -188,6 +239,14 @@ def test_delete_config_cancels_the_thread_with_completed_at(seeded, browser_page
     assert stamp >= datetime.fromisoformat(seeded["started_at"]), (
         f"completed_at {completed} precedes started_at {seeded['started_at']}"
     )
+    # ...and the cancel write CLEARED the stale per-stage state (issue #17):
+    # the cancelled issue renders as CLOSED, never as its last run — the
+    # same clean-state set the graph's terminal branches and the thread
+    # page's direct close clear.
+    for field in _STALE_SEED:
+        assert values.get(field) is None, (
+            f"{field} survived the cancel-on-config-delete write"
+        )
 
     # ...the config + the pin are removed (performDelete unpin + deletes the
     # config right after the thread loop — poll, don't race it)...

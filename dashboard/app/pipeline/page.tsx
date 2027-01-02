@@ -15,6 +15,7 @@ import {
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { syncBaseConfig } from "@/lib/base-sync";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
+import { terminalCleanStateValues } from "@/lib/terminal-clean-state";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { PipelineTopology } from "@/components/pipeline-topology";
@@ -543,7 +544,10 @@ export default function PipelinePage() {
               // status records when it happened — or the issue's "time taken"
               // silently disappears on that path (same invariant as the
               // escalation's cancel branch and the thread page's direct
-              // close).
+              // close). The write ALSO clears the terminal clean-state set
+              // (issue #17 — the same per-stage failure/evidence fields the
+              // graph's terminal branches and the direct close clear): the
+              // cancelled issue renders as CLOSED, not as its last run.
               await fetch(`/api/aegra/threads/${threadId}/state`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
@@ -551,6 +555,7 @@ export default function PipelinePage() {
                   values: {
                     status: "cancelled",
                     completed_at: new Date().toISOString(),
+                    ...terminalCleanStateValues(),
                   },
                 }),
               });

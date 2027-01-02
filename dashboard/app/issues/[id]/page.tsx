@@ -32,6 +32,7 @@ import {
   type QueuedDecision,
 } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
+import { terminalCleanStateValues } from "@/lib/terminal-clean-state";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
@@ -1466,11 +1467,13 @@ export default function ThreadDetailPage() {
    * the graph's terminal branches as closely as the bypass allows: the same
    * status + escalation_choice, the same cleanup (cancel: worktrees AND
    * branch, like the graph's cancel branch; done: worktrees only — the
-   * branch is retained), and a timeline event so Run activity shows the
-   * close. The state update writes a fresh checkpoint, which clears the
-   * pending interrupt — the decision card disappears. (The pipeline page's
-   * cancel-on-config-delete uses the same bypass pattern.) Best-effort:
-   * cleanup failures toast, never block the close. */
+   * branch is retained), the same terminal CLEAN-STATE clear (issue #17 —
+   * ``terminalCleanStateValues``, the shared set the graph branches merge),
+   * and a timeline event so Run activity shows the close. The state update
+   * writes a fresh checkpoint, which clears the pending interrupt — the
+   * decision card disappears. (The pipeline page's cancel-on-config-delete
+   * uses the same bypass pattern.) Best-effort: cleanup failures toast,
+   * never block the close. */
   async function closeIssueDirectly(action: "cancel" | "done") {
     const status = action === "cancel" ? "cancelled" : "done";
     try {
@@ -1522,7 +1525,11 @@ export default function ThreadDetailPage() {
         stopSessions: action === "cancel",
       });
       // 3. Write the terminal state — the timeline channel's `add` reducer
-      //    appends the event to the checkpointed history.
+      //    appends the event to the checkpointed history. The state write
+      //    ALSO clears the terminal clean-state set (issue #17): the same
+      //    per-stage failure/evidence fields the graph's terminal branches
+      //    clear, so the stranded close renders like one (no stale red
+      //    node / banner / findings / PR references).
       const res = await fetch(`/api/aegra/threads/${threadId}/state`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1533,6 +1540,7 @@ export default function ThreadDetailPage() {
             // Terminal metadata (issue #35): every writer of a terminal
             // status records when it happened — the issue's "time taken".
             completed_at: new Date().toISOString(),
+            ...terminalCleanStateValues(),
             timeline: [
               {
                 node: action === "cancel" ? "escalated" : "done",

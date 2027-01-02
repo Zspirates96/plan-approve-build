@@ -63,10 +63,18 @@ The decision arrives as ``Command(resume=...)``:
   checkout goes), then the terminal cancel branch deletes the worktrees AND
   the branch family (disposable — the merged PR is the record) and CLOSES
   the issue's PR when one is open (cancel is the only path that disposes of
-  it; a round-cap escalation leaves the PR open);
+  it; a round-cap escalation leaves the PR open). The CLEAN-STATE reset
+  (issue #16's contract, extended by issue #17) clears the same per-stage
+  FAILURE/EVIDENCE set the restart clears — plus ``retry_command`` — so the
+  closed issue renders as CLOSED, not as the failed run (no stale red node,
+  conflict banner, findings, outputs, or PR/branch references to what the
+  cancel just disposed of); the close outcomes still ride the timeline);
 - ``done`` — mark the issue done from the escalation (terminal ``done``
   status — the pipeline counts it COMPLETE). Like cancel it deletes the
-  issue's worktrees, but RETAINS the branch (the work may be wanted).
+  issue's worktrees, but RETAINS the branch (the work may be wanted) — and
+  like cancel it clears the CLEAN-STATE set (issue #17): nothing would ever
+  overwrite the stale fields on a terminal thread, so the decision itself
+  clears them — a completed issue renders COMPLETE, not red-failed.
 
 The compiler's post-escalation router reads ``state["escalation_choice"]``
 (+ ``escalation.node`` / ``gate`` / ``previous``) to pick the target.
@@ -96,6 +104,78 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 VALID_ACTIONS = ("continue", "restart", "cancel", "done")
+
+# -- the CLEAN-STATE reset (issue #16, extended to the TERMINAL decisions by
+# issue #17): the per-stage FAILURE and EVIDENCE state a closed or restarted
+# issue must NOT render. ONE source of truth for every branch that clears it
+# (restart / cancel / done) — per-branch copies drift silently (issue #16
+# already had to extend the list once). The dashboard's red "failed" node
+# treatment derives from ``stage_error`` ALONE, so it heads the list; the
+# rest are the stale surfaces the panels read (the routers' status markers,
+# the pr panel's conflict banner, the findings lists, the node cards' live
+# outputs / command evidence / reported hints, the PR references).
+#
+# KEPT by every branch that merges this set: the run HISTORY
+# (``timeline`` / ``stage_history`` / ``node_runs`` — the repo's durable
+# record across every decision), the terminal metadata (``status`` /
+# ``escalation_choice`` / ``completed_at``) and the cleanup outcomes, and
+# the branch/worktree identity fields (the workspace cleanup owns them —
+# ``state.branch`` stays because the PR panel renders it after done).
+#
+# ``platform_kill`` is deliberately NOT in the set: cancel/done are the
+# terminal branches that "never see it" (see the continue/restart dict
+# below), and the kill watchdog's candidate sets exclude terminal statuses —
+# a leftover marker could never fire.
+#
+# ``continue`` deliberately keeps ALL of it: the red while the retried node
+# runs is accurate information about the node being retried, and its success
+# clears ``stage_error`` via the work wrapper.
+_CLEAN_STATE_RESET = {
+    # The failure state: the red/failed node treatment's only source.
+    "stage_error": None,
+    # The consumed decision context: the escalation the branch just consumed
+    # must not steer a LATER decision (the queue worker's zombie-thread
+    # repair prefers ``escalation.node`` / ``stage_error.node`` as its
+    # as_node target), and a stop that raced past its target stage must not
+    # ride along (the work wrapper clears it on the next successful node —
+    # a decision here should not inherit it at all).
+    "escalation": None,
+    "stop_request": None,
+    # Stale routing/status markers (the compiler's routers and the panels
+    # read them): none of the old run's outcomes survives. ``conflict`` also
+    # renders the pr panel's warning banner; the findings lists distinguish
+    # "not run yet" (None) from "clean" ([]) — a closed/fresh issue has run
+    # neither.
+    "verify_status": None,
+    "review_status": None,
+    "test_status": None,
+    "merge_outcome": None,
+    "pr_outcome": None,
+    "conflict": None,
+    "test_findings": None,
+    "review_findings": None,
+    # Stale per-stage outputs + evidence (the node card's live fields): the
+    # old run's CI output, command evidence and summaries are discarded-run
+    # metadata. The command HINTS are the previous run's agents' reports.
+    "verify_output": None,
+    "verify_command": None,
+    "verify_exit": None,
+    "verify_command_hint": None,
+    "deploy_command_hint": None,
+    "implement_summary": None,
+    "implement_commit_url": None,
+    "review_summary": None,
+    "test_output": None,
+    "deploy_output": None,
+    "deploy_command": None,
+    # The PR references: the panels read "(no PR yet)" without them. The
+    # cancel branch CLOSES the PR before merging this set (it reads
+    # ``pr_number`` off the PRE-clear state); done leaves any open PR open
+    # on GitHub — the cleared fields are dashboard live-state only.
+    "pr_number": None,
+    "pr_url": None,
+    "pr_description": None,
+}
 
 
 def _close_open_pr(services, state: PipelineState) -> str:
@@ -177,6 +257,17 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                 "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 **updates,
                 **branch_updates,
+                # The CLEAN-STATE reset (issue #16's contract, extended by
+                # issue #17): cancel disposes of the PR and the branch family,
+                # so the surviving references point at NOTHING live — the
+                # closed issue must render as CLOSED, not as the failed run.
+                # ORDERING: ``_close_open_pr`` above reads ``pr_number`` off
+                # the PRE-clear state — the clear rides in this RETURNED dict
+                # (applied at the checkpoint commit), never a pre-close
+                # state mutation. ``retry_command`` goes too (a terminal issue
+                # never re-runs, so the stale shell override has no consumer).
+                "retry_command": None,
+                **_CLEAN_STATE_RESET,
                 "timeline": [
                     timeline_event(
                         "escalated",
@@ -202,6 +293,15 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                 # status records when it happened — the issue's "time taken".
                 "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 **updates,
+                # The CLEAN-STATE reset (issue #17): a done issue is COMPLETE
+                # and NO node will ever run again to overwrite the stale
+                # fields, so the decision itself clears them — the same set
+                # the restart/cancel branches clear (+ ``retry_command``).
+                # The branch is RETAINED and any open PR stays open on GitHub
+                # (cancel is the only path that disposes of PRs) — the cleared
+                # fields are dashboard live-state only.
+                "retry_command": None,
+                **_CLEAN_STATE_RESET,
                 "timeline": [
                     timeline_event(
                         "done", {"status": "done", "worktrees": outcome}
@@ -330,70 +430,18 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                     # stage resolves, so the display stays sensible.
                     "stage_models": {},
                     # -- the CLEAN-STATE reset (issue #16): a restarted issue
-                    # must render AS IF FRESHLY CREATED. The dashboard's red
-                    # "failed" node treatment derives from ``stage_error``
-                    # alone — the pre-restart run's failure goes with the
-                    # restart (continue deliberately KEEPS it: the red while
-                    # the retried node runs is accurate info about that node,
-                    # and its success clears the field via the work wrapper).
-                    "stage_error": None,
-                    # The consumed decision context: the escalation the
-                    # restart just consumed must not steer a LATER repair —
-                    # the queue worker's zombie-thread repair prefers
-                    # ``escalation.node`` / ``stage_error.node`` as its
-                    # as_node target, and a crashed post-restart run would
-                    # be repaired against the OLD pre-restart failure node.
-                    # Every escalation path writes a fresh context when it
-                    # escalates, and the dashboard derives its highlight from
-                    # the live interrupt — never from this field.
-                    "escalation": None,
-                    # Belt-and-braces: a stop that raced past its target
-                    # stage must not ride into the restarted run (the work
-                    # wrapper clears it on its next successful node — a
-                    # restart should not inherit it at all).
-                    "stop_request": None,
-                    # Stale routing/status markers (the compiler's routers and
-                    # the panels read them): none of the old run's outcomes
-                    # survives a fresh start. ``conflict`` also renders the
-                    # pr panel's warning banner; the findings lists
-                    # distinguish "not run yet" (None) from "clean" ([]) — a
-                    # freshly created issue has run neither.
-                    "verify_status": None,
-                    "review_status": None,
-                    "test_status": None,
-                    "merge_outcome": None,
-                    "pr_outcome": None,
-                    "conflict": None,
-                    "test_findings": None,
-                    "review_findings": None,
-                    # Stale per-stage outputs + evidence (the node card's live
-                    # fields): the old run's CI output, command evidence,
-                    # summaries and PR references are discarded-run metadata —
-                    # the restart force-resets the branch to the start ref, so
-                    # the old PR reference goes with it (the panel reads "(no
-                    # PR yet)" like a fresh issue; the pr stage always re-runs
-                    # — and re-records the number — before the merge node can
-                    # read it). The command HINTS are the previous run's
-                    # agents' reports: a fresh issue carries none, and the
-                    # restarted run's agent stages re-report them before the
-                    # shell stages run (exactly why ``retry_command`` goes
-                    # above). The run HISTORY (``stage_history`` /
+                    # must render AS IF FRESHLY CREATED — no stale red
+                    # highlight, no stale outputs. The shared constant
+                    # (restart clears the same set the terminal cancel/done
+                    # branches clear — issue #17; continue deliberately KEEPS
+                    # it: the red while the retried node runs is accurate info
+                    # about that node, and its success clears the field via
+                    # the work wrapper). The run HISTORY (``stage_history`` /
                     # ``node_runs`` / ``timeline``) deliberately SURVIVES: it
                     # is the repo's durable record across every decision.
-                    "verify_output": None,
-                    "verify_command": None,
-                    "verify_exit": None,
-                    "verify_command_hint": None,
-                    "deploy_command_hint": None,
-                    "implement_summary": None,
-                    "implement_commit_url": None,
-                    "review_summary": None,
-                    "test_output": None,
-                    "deploy_output": None,
-                    "deploy_command": None,
-                    "pr_number": None,
-                    "pr_url": None,
-                    "pr_description": None,
+                    # ``retry_command`` goes in the run-level reset above (a
+                    # fresh start carries no shell override).
+                    **_CLEAN_STATE_RESET,
                 }
             )
             # The workspace resets IN PLACE (the branch + dev worktree
