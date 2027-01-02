@@ -307,6 +307,18 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                     # (clear_tracked_sessions below) — it is the retry's
                     # adoption source, so the trail must go too.
                     "sessions": {},
+                    # The resolved-model metadata is fresh-start too: emptying
+                    # it is what lets the issue-creation guard
+                    # (nodes/agents.run_stage_agent) treat the restarted
+                    # pipeline's FIRST agent run as a fresh start, so the
+                    # model-load holder table is RE-SYNCED from OpenCode —
+                    # drift accumulated over the issue's lifetime (foreign
+                    # sessions started/stopped mid-issue, leaked or pruned
+                    # holders) does not persist into the restarted run. The
+                    # dashboard merges it with the live tracking (also wiped)
+                    # and falls back to the configured pin until the first
+                    # stage resolves, so the display stays sensible.
+                    "stage_models": {},
                 }
             )
             # The workspace resets IN PLACE (the branch + dev worktree

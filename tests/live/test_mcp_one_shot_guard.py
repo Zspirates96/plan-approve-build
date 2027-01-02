@@ -57,6 +57,7 @@ from tests.live.conftest import STACK_URL as STACK
 REGISTRY_NS = ["pipeline", "mcp", "registry"]
 SIGNALS_NS = ["pipeline", "mcp", "signals"]
 EVENTS_NS = ["pipeline", "events"]
+MODEL_LOAD_NS = ["pipeline", "model_load"]  # the internal load table's root
 
 # The Bearer token the test MCP server authenticates the client with (the
 # production token comes from MCP_AUTH_TOKEN — this is test-only wiring).
@@ -95,6 +96,19 @@ def _registry_item(stack, session_id: str) -> dict | None:
     r = stack.client.get(
         f"{STACK}/store/items",
         params={"namespace": ".".join(REGISTRY_NS), "key": session_id},
+    )
+    if r.status_code == 404:
+        return None
+    assert r.status_code == 200, r.text
+    return r.json().get("value")
+
+
+def _holder_item(stack, namespace: list[str], key: str) -> dict | None:
+    """One model-load holder item's value (None once the release deleted it
+    — the DELETE route the MCP server's StoreClient uses)."""
+    r = stack.client.get(
+        f"{STACK}/store/items",
+        params={"namespace": ".".join(namespace), "key": key},
     )
     if r.status_code == 404:
         return None
@@ -481,6 +495,78 @@ def test_report_error_escape_hatch_over_the_real_protocol(mcp_url, stack):
         assert after.startswith("Recorded"), after
     finally:
         _sweep(stack, thread_id, ["ses_guard_3", "ses_guard_4"])
+
+
+def test_report_releases_the_model_load_holder_over_the_real_protocol(mcp_url, stack):
+    """The workload release over the real protocol and the REAL store: the
+    first recorded submit deletes the session's holder from the internal
+    model-load table (the registry entry's ``model`` picking the RIGHT
+    holder) and stamps ``released_at`` — exactly once: the later
+    ``report_error`` (never one-shot itself) sees the stamp and releases
+    nothing a second time. This is the submit-window race fix over the
+    wire: the model is free the instant it reports, before its OpenCode
+    session finishes going idle."""
+    thread_id = stack.create_thread()
+    holder_ns = [*MODEL_LOAD_NS, "test"]  # the session's role
+    holder_key = f"{thread_id}/test:0"
+    try:
+        _register(stack, "ses_release_1", thread_id, model="acme/release-model")
+        stack.store_put(
+            holder_ns,
+            holder_key,
+            {
+                "session": "ses_release_1",
+                "model": "acme/release-model",
+                "thread_id": str(thread_id),
+                "stage_key": "test:0",
+                "kind": "test",
+                "at": "2026-01-01T00:00:00+00:00",
+            },
+        )
+        # Precondition: the holder exists (the node's acquire shape).
+        assert _holder_item(stack, holder_ns, holder_key) is not None
+
+        def go():
+            return _run(
+                _call_tools(
+                    mcp_url,
+                    [
+                        (
+                            "ses_release_1",
+                            "test_submit",
+                            {"verdict": "pass", "report": "the real result"},
+                        ),
+                        (
+                            "ses_release_1",
+                            "report_error",
+                            {"message": "a late note"},
+                        ),
+                    ],
+                )
+            )
+
+        _, (first, err) = go()
+        assert first.startswith("Recorded"), first
+        # report_error is NEVER one-shot — it still lands (the escape hatch).
+        assert err.startswith("Recorded"), err
+        # The holder is GONE from the real store: the DELETE route worked.
+        assert _holder_item(stack, holder_ns, holder_key) is None
+        reg = _registry_item(stack, "ses_release_1")
+        assert reg is not None
+        # The release stamp landed once (the first submit); the guard stamp
+        # (stage-submit tools only) landed too; the model rode through.
+        assert reg.get("released_at")
+        assert reg.get("submitted_at")
+        assert reg["model"] == "acme/release-model"
+        # The signal path still works AROUND the release: the late
+        # report_error overwrote the signal with the error payload (the
+        # escape hatch lands) — the release never changes that.
+        sig = _signal_item(stack, thread_id)
+        assert sig is not None
+        assert sig.get("status") == "error"
+    finally:
+        _delete_item(stack, holder_ns, holder_key)
+        _sweep(stack, thread_id, ["ses_release_1"])
 
 
 def test_report_waiting_stamps_the_registry_over_the_real_protocol(mcp_url, stack):

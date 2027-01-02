@@ -84,7 +84,13 @@ from typing import Any
 
 import httpx
 
-from plan_approve_build.mcp_signals import complete_payload, event_channel, poke_message
+from plan_approve_build.mcp_signals import (
+    complete_payload,
+    event_channel,
+    model_load_holder_key,
+    now_iso,
+    poke_message,
+)
 from plan_approve_build.nodes.prompts import NUDGE_MARKER
 
 
@@ -1289,6 +1295,46 @@ class SignalBus:
 # -- services wiring -----------------------------------------------------------------
 
 
+# The model-load table's namespace under ``mock_services()`` (user-scoped, as
+# the services wire it) + helpers the table-driven auto-model tests use.
+MODEL_LOAD_NS = ("users", "anonymous", "pipeline", "model_load")
+
+
+def model_load_holders(store, role: str = "dev") -> list:
+    """The holder items under a role's model-load namespace — for assertions
+    (each ``SimpleNamespace(key, value)``; ``value`` is the holder dict)."""
+    return store.search(MODEL_LOAD_NS + (role,), limit=500)
+
+
+def seed_model_load_holder(
+    store,
+    model: str,
+    *,
+    role: str = "dev",
+    thread_id: str = "tid-seed",
+    stage_key: str = "plan",
+    session: str = "ses_seed",
+    kind: str | None = None,
+):
+    """PUT a holder item exactly as the node's acquire would — makes ``model``
+    look BUSY to the resolver (the internal table is the resolver's load
+    source now, not an OpenCode probe). Returns the holder key."""
+    key = model_load_holder_key(thread_id, stage_key)
+    store.put(
+        MODEL_LOAD_NS + (role,),
+        key,
+        {
+            "session": session,
+            "model": model,
+            "thread_id": thread_id,
+            "stage_key": stage_key,
+            "kind": kind,
+            "at": now_iso(),
+        },
+    )
+    return key
+
+
 def mock_services(
     project_dir: str = "/repo/demo",
     workspace: str = "/repo",
@@ -1329,6 +1375,9 @@ def mock_services(
         sessions_ns=("users", "anonymous", "pipeline", "sessions"),
         signals_ns=("users", "anonymous", "pipeline", "mcp", "signals"),
         mcp_registry_ns=("users", "anonymous", "pipeline", "mcp", "registry"),
+        # The internal model-load table the auto-model resolver reads instead
+        # of probing OpenCode (acquired by the node, released on report).
+        model_load_ns=("users", "anonymous", "pipeline", "model_load"),
         events_ns=("users", "anonymous", "pipeline", "events"),
         # The event bus's wake-up layer (Redis pub/sub double): the bus pokes
         # after every store write, so the waits run event-driven like

@@ -18,6 +18,13 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
                           wait cap for AGENT stages (unset -> 7200s = 2h). The
                           LEGACY key ``default_timeout`` is still read as a
                           fallback (inert once the Settings page saves).
+- ``pipeline/model_load`` — (+ ``<role>``) one holder item per in-flight stage
+                          run: the internal per-model workload table the
+                          auto-model resolver reads instead of probing OpenCode
+                          on every node (acquired by the node, released by the
+                          MCP server / the node on report; synced with OpenCode
+                          only at issue creation and restart). See
+                          mcp_signals.MODEL_LOAD_NS and opencode/auto_model.py.
 - ``pipeline/meta``     — key ``shell_timeout`` -> {"seconds": n}: the default
                           command timeout for SHELL stages (verify/deploy)
                           (unset -> 1800s = 30min). The LEGACY key
@@ -37,6 +44,7 @@ from plan_approve_build.mcp_signals import (
     CHUNK_SECS,
     EVENTS_NS,
     FALLBACK_CHUNKS,
+    MODEL_LOAD_NS,
     MONITOR_INTERVAL_SECS,
     REGISTRY_NS,
     SIGNALS_NS,
@@ -122,6 +130,14 @@ class PipelineServices:
     # stages fail loudly (the signal bus is mandatory, never optional).
     mcp_registry_ns: tuple[str, ...] | None = None
     signals_ns: tuple[str, ...] | None = None
+    # Pre-scoped model-load table (mcp_signals.MODEL_LOAD_NS): the internal
+    # per-model workload table the auto-model resolver reads INSTEAD of
+    # probing OpenCode on every node. One holder item per in-flight stage run
+    # under ``model_load_ns + (<role>,)``; the node acquires it when a run
+    # starts and the MCP server / the node release it when the model reports.
+    # Unset -> load tracking degrades to "no information" (every model stays a
+    # candidate), never a failure.
+    model_load_ns: tuple[str, ...] | None = None
     # Pre-scoped halt-marker namespace (stop/delete events — mcp_signals.
     # EVENTS_NS): the dashboard's Stop/Delete writes ``events_ns/
     # (<thread_id>,) -> halt``; waiting nodes read it on every store-check
@@ -273,6 +289,7 @@ class PipelineServices:
             user_id=user_id,
             mcp_registry_ns=user_scoped(user_id, REGISTRY_NS),
             signals_ns=user_scoped(user_id, SIGNALS_NS),
+            model_load_ns=user_scoped(user_id, MODEL_LOAD_NS),
             events_ns=user_scoped(user_id, EVENTS_NS),
             # The event-bus wake-ups: the API container already carries
             # REDIS_URL (Aegra's broker) — unset -> pure store polling.

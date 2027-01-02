@@ -17,6 +17,7 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
+import pytest
 
 from plan_approve_build.queue_worker import (
     AGENT_ERROR_SCAN_CAP,
@@ -2504,3 +2505,127 @@ def test_decision_item_matching_interrupt_kinds_dispatch():
         tick(fake)
         assert started_ids(fake) == [tid], action
         assert fake.queue_keys() == [], action
+
+
+# --------------------------------------------------------------------------
+# 20. run(): the RESTART model-load re-anchor (sync at startup, before the
+#     first tick) — the one of the ONLY two points the holder table is synced
+#     with OpenCode (the other is issue creation).
+# --------------------------------------------------------------------------
+
+
+class _StopLoop(BaseException):
+    """Breaks ``run()``'s ``while True`` from a scripted tick. A BASE
+    exception on purpose: ``run()`` wraps the tick in ``except Exception``
+    (the failed-tick retry), so only a BaseException escapes the loop."""
+
+
+def _drive_run(monkeypatch, sync):
+    """Run ``queue_worker.run()`` against a scripted sync + tick, returning
+    the recorded event sequence. ``sync(self, url, events)`` stands in for
+    ``_sync_model_load_restart``; the tick records and stops the loop after
+    ONE pass. No real HTTP: both the sync and the tick are replaced, so the
+    client ``run()`` builds is never used for a request."""
+    from plan_approve_build import queue_worker as qw
+
+    events: list = []
+
+    def sync_fn(self, url):
+        sync(self, url, events)
+
+    def tick_fn(self):
+        events.append("tick")
+        raise _StopLoop()
+
+    monkeypatch.setattr(qw.QueueWorker, "_sync_model_load_restart", sync_fn)
+    monkeypatch.setattr(qw.QueueWorker, "tick", tick_fn)
+
+    async def go():
+        await qw.run(url="http://aegra.test", interval=0, user_id="anonymous")
+
+    try:
+        asyncio.run(go())
+    except _StopLoop:
+        pass
+    return events
+
+
+def test_run_syncs_the_model_load_table_before_the_first_tick(monkeypatch):
+    """RESTART re-anchor: ``run()`` syncs the auto-model holder table from
+    OpenCode ONCE — and BEFORE the first dispatch tick — so the very first
+    pass dispatches against a freshly rebuilt table, never a stale one."""
+    events = _drive_run(monkeypatch, lambda self, url, ev: ev.append(("sync", url)))
+    assert events == [("sync", "http://aegra.test"), "tick"]
+
+
+def test_run_starts_ticking_when_the_restart_sync_fails(monkeypatch, caplog):
+    """The restart sync is best effort: a failure is logged and ``run()``
+    STILL starts ticking on the EXISTING table — housekeeping never wedges
+    dispatch (a dead OpenCode server at boot must not stall the queue)."""
+
+    def boom(self, url, ev):
+        raise RuntimeError("OpenCode down")
+
+    with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+        events = _drive_run(monkeypatch, boom)
+    assert events == ["tick"]  # the loop started despite the failed sync
+    assert any("model-load restart sync failed" in r.getMessage() for r in caplog.records)
+
+
+def test_sync_model_load_restart_covers_every_resolved_role(monkeypatch):
+    """The restart sync rebuilds EVERY role the resolver can serve — dev +
+    test (production is a shell stage, never resolved) — through the sync HTTP
+    store, and ONE role's failure is logged without blocking the next role."""
+    import plan_approve_build.opencode.auto_model as am
+
+    attempted: list[str] = []
+
+    def fake_sync(services, role):
+        attempted.append(role)
+        if role == "dev":
+            raise RuntimeError("dev server unreachable")
+
+    monkeypatch.setattr(am, "sync_model_load", fake_sync)
+
+    async def go():
+        async with httpx.AsyncClient(base_url="http://aegra.test") as client:
+            QueueWorker(client, "anonymous")._sync_model_load_restart("http://aegra.test")
+
+    asyncio.run(go())
+    # dev failed; test still synced — the loop over roles is failure-isolated.
+    assert attempted == ["dev", "test"]
+
+
+def test_restart_sync_services_build_clients_from_the_servers_registry(monkeypatch):
+    """The restart-sync services shim builds an OpenCodeClient per role from
+    ``pipeline/servers`` (this worker's user-scoped namespace) and RAISES
+    ``LookupError`` for an unconfigured role — which ``sync_model_load``
+    degrades on (that role leaves the table untouched)."""
+    from plan_approve_build import queue_worker as qw
+
+    fake = FakeAegra()
+    servers_ns = ("users", "anonymous", "pipeline", "servers")
+    fake.store[(servers_ns, "dev")] = {"url": "http://opencode-dev.test"}
+    real_client = httpx.Client
+
+    def client_factory(*args, **kwargs):
+        kwargs.setdefault("transport", httpx.MockTransport(fake.handle))
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_factory)
+
+    store = qw._SyncHttpStore("http://aegra.test")
+    try:
+        services = qw._RestartSyncServices(
+            store,
+            model_load_ns=("users", "anonymous", "pipeline", "model_load"),
+            registry_ns=("users", "anonymous", "pipeline", "mcp", "registry"),
+            servers_ns=servers_ns,
+        )
+        # The configured role builds a client (cached across calls)...
+        assert services.client_for("dev") is services.client_for("dev")
+        # ...and an unconfigured role raises LookupError (the degrade signal).
+        with pytest.raises(LookupError):
+            services.client_for("test")
+    finally:
+        store.close()

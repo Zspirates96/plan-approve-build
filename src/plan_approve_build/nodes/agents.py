@@ -100,11 +100,18 @@ from plan_approve_build.mcp_signals import (
     STATUS_STOPPED,
     WAITING_KEY,
     event_channel,
+    model_load_holder_key,
     poke_message,
 )
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.events import timeline_event
-from plan_approve_build.opencode.auto_model import is_auto_model, resolve_auto_model
+from plan_approve_build.opencode.auto_model import (
+    is_auto_model,
+    resolve_auto_model,
+    resolved_model_ref,
+    resolves_by_load,
+    sync_model_load,
+)
 from plan_approve_build.opencode.client import (
     OpenCodeError,
     OpenCodeTimeout,
@@ -548,14 +555,20 @@ def _register_stage_session(
     kind: str | None,
     role: str,
     run_id: str | None,
+    model: Any = None,
 ) -> None:
     """Write the stage's MCP registry entry (session id -> stage context) —
     the MCP server resolves every inbound tool call through it, so this MUST
     happen BEFORE the prompt is sent (the agent can report any time during
     its run). Re-written on every run (retries reuse the session; the fresh
-    ``run_id`` refreshes the entry). Best-effort by contract: a store blip
-    degrades to "the agent's tool calls are rejected as unregistered" — the
-    stage's timeout escalation surfaces it, never a crash."""
+    ``run_id`` refreshes the entry). The entry also carries ``model`` — the
+    concrete model this run resolved to, normalised to ``"provider/model-id"``
+    (a ``{providerID, id}`` dict pin normalises the same way; ``None`` ONLY for
+    a server-default run, which cannot be attributed) — so the MCP server can
+    release the RIGHT holder when that model reports. Best-effort by contract:
+    a store blip degrades to "the agent's tool calls are rejected as
+    unregistered" — the stage's timeout escalation surfaces it, never a
+    crash."""
     store = getattr(services, "store", None)
     ns = getattr(services, "mcp_registry_ns", None)
     if store is None or ns is None or not thread_id:
@@ -569,6 +582,7 @@ def _register_stage_session(
         "kind": kind,
         "role": role,
         "run_id": run_id,
+        "model": resolved_model_ref(model),
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     try:
@@ -596,6 +610,87 @@ def _unregister_stage_session(services: Any, session_id: str) -> None:
         if callable(delete):
             delete(tuple(ns), str(session_id))
     except Exception:  # noqa: BLE001 — hygiene only; the replacement decides
+        pass
+
+
+def _acquire_model_load(
+    services: Any,
+    thread_id: str | None,
+    session_id: str,
+    *,
+    role: str,
+    stage_key: str,
+    kind: str | None,
+    model: Any,
+) -> None:
+    """Record this run's model workload in the internal table (+1): PUT the
+    holder item ``<thread_id>/<stage_key>`` under the role's model-load
+    namespace. Called once a run has a resolved model and session, BEFORE the
+    prompt is sent — the resolver then counts this run toward the model's load
+    instead of probing OpenCode.
+
+    Idempotent by key: retries and crash-recovery re-runs re-acquire the SAME
+    holder (never a double count), a resolved-model change between rounds
+    overwrites the same holder with the new model (the holder follows the run),
+    and parallel reviewers get distinct ``<stage>:<i>`` keys. Skipped ONLY when
+    the resolved model carries NO explicit pin (a server-default run cannot be
+    attributed); a ``{providerID, id}`` dict pin is normalised to
+    ``"provider/model-id"`` and counted exactly like a string pin (the old
+    in-use probe read each session's pinned model and attributed both).
+    Best-effort by contract (like :func:`_register_stage_session`): a store
+    blip degrades to "this run is invisible to load accounting", never a
+    failure."""
+    store = getattr(services, "store", None)
+    ns = getattr(services, "model_load_ns", None)
+    if store is None or ns is None or not thread_id:
+        return
+    ref = resolved_model_ref(model)
+    if not ref:
+        return
+    value: dict[str, Any] = {
+        "session": str(session_id),
+        "model": ref,
+        "thread_id": str(thread_id),
+        "stage_key": stage_key,
+        "kind": kind,
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        store.put(
+            tuple(ns) + (role,),
+            model_load_holder_key(str(thread_id), stage_key),
+            value,
+        )
+    except Exception:  # noqa: BLE001 — best effort; load accounting degrades
+        pass
+
+
+def _release_model_load(
+    services: Any,
+    thread_id: str | None,
+    role: str,
+    stage_key: str,
+) -> None:
+    """Release this run's model workload (-1): DELETE the holder item
+    ``<thread_id>/<stage_key>``. The safety net on EVERY wait-loop exit — a
+    timeout (:class:`AgentSignalTimeout`), a stop (``StageStopped`` /
+    ``ThreadDeleted``) or an unexpected error would otherwise leak +1 workload
+    until the next sync (the old probe self-healed because finished sessions
+    drop out of the active listing; the internal table only sees the events it
+    is told about). On the success path the MCP server's release already
+    deleted the holder, so this DELETE is a no-op — DELETE semantics make the
+    ordering harmless: the MCP release and this node cleanup can race in either
+    order and the result is identical. Best-effort by contract; a store blip
+    leaves the orphan for the next sync."""
+    store = getattr(services, "store", None)
+    ns = getattr(services, "model_load_ns", None)
+    if store is None or ns is None or not thread_id:
+        return
+    try:
+        delete = getattr(store, "delete", None)
+        if callable(delete):
+            delete(tuple(ns) + (role,), model_load_holder_key(str(thread_id), stage_key))
+    except Exception:  # noqa: BLE001 — best effort; the sync reconciles
         pass
 
 
@@ -2922,10 +3017,10 @@ def run_stage_agent(
     resolved model changed since creation (OpenCode pins a session's model and
     ignores patches): the session is then recreated on the new model. The model
     resolves as: the explicit ``model`` argument (the ``auto`` sentinel
-    resolves via the Settings priority list — an in-use probe on the stage's
-    server, then a short-prompt availability probe on the idle candidates;
-    the least-loaded fallback chooses silently) -> the server's own default
-    (unset model).
+    resolves via the Settings priority list — the LOAD read is the internal
+    holder table (no per-resolution OpenCode probe), then a short-prompt
+    availability probe on the idle candidates; the least-loaded fallback
+    chooses silently) -> the server's own default (unset model).
 
     RETRY ADOPTION: a node that fails hard never RETURNS, so its session id
     never reaches ``state.sessions`` — when a retry (a NEW run, or a bare
@@ -3004,6 +3099,22 @@ def run_stage_agent(
     # resolver never raises (every probe is best effort); its least-loaded
     # fallback is silent and simply returns the chosen model.
     if is_auto_model(model):
+        # ISSUE CREATION: the thread's FIRST agent run re-anchors this role's
+        # holder table from OpenCode — one of the ONLY two points the table is
+        # synced (the other is worker restart); every other execution reads the
+        # table and never probes. Every start path (dispatcher, dashboard
+        # "Start now", draft start) converges on the first node run, and an
+        # escalation ``restart`` (which wipes ``sessions`` / ``stage_models``)
+        # re-syncs by design. Skipped when the resolver would short-circuit
+        # (empty / single curated model — no load choice to inform) and on a
+        # later run (prior agent work present). Best effort: a sync failure
+        # never fails the stage.
+        if (
+            resolves_by_load(services)
+            and not (state.get("sessions") or {})
+            and not (state.get("stage_models") or {})
+        ):
+            sync_model_load(services, role)
         model = resolve_auto_model(services, role)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
@@ -3126,6 +3237,22 @@ def run_stage_agent(
         kind=kind,
         role=role,
         run_id=run_id,
+        model=model,
+    )
+    # ACQUIRE (+1): record this run's model workload in the internal holder
+    # table BEFORE the prompt is sent — the resolver counts it instead of
+    # probing OpenCode, so a model that later reports is freed the instant it
+    # does. Idempotent by key (retries / crash-recovery re-acquire the same
+    # holder; a resolved-model change overwrites it; parallel reviewers get
+    # distinct keys). Skipped for a server-default run (no model to attribute).
+    _acquire_model_load(
+        services,
+        thread_id,
+        session_id,
+        role=role,
+        stage_key=key,
+        kind=kind,
+        model=model,
     )
     wait_secs = effective_agent_timeout(services)
     deadline = time.monotonic() + wait_secs
@@ -3182,114 +3309,125 @@ def run_stage_agent(
             message_id=prompt_message_id,
             model=model if isinstance(model, str) else None,
         )
-    while True:
-        if text is not None:
-            client.send_prompt(session_id, text, message_id=prompt_message_id)
-        # The wait is the SIGNAL, not the session: the agent reports through
-        # the pipeline MCP server (the tool call lands in the store); the
-        # deadline is the stage timeout — an idle session without a report is
-        # NOT done (the agent may have delegated the work away). The monitor
-        # is the wait's second witness: an idle session whose bus is DEAD
-        # cannot report at all (its catalog never refreshes) — the channel
-        # verdict replaces the session instead of burning the deadline.
-        monitor.bind(client, session_id)
-        try:
-            # The SHARED deadline rides every attempt: a replacement consumes
-            # the stage's remaining budget, it never resets it — and
-            # ``wait_secs`` stays the timeout message's number (the full
-            # stage cap, not "what was left").
-            payload = _wait_for_signal(
-                services,
-                thread_id,
-                key,
-                wait_secs,
-                stage_id=stage_id,
-                role=role,
-                monitor=monitor,
-                deadline=deadline,
-            )
-            break
-        except McpChannelDown as exc:
-            stats["restarts"] += 1
-            log.warning(
-                "stage '%s' (thread %s, session %s): the reporting channel is "
-                "unusable while the session sits idle without a report — %s. "
-                "Replacing the session (restart #%d; the stage's deadline is "
-                "shared, never reset)",
-                stage_id,
-                thread_id,
-                session_id,
-                exc,
-                stats["restarts"],
-            )
-            _discard_session(client, session_id)
-            # The replaced session's registry entry dies with it (hygiene —
-            # nothing else sweeps the registry; best effort, the replacement
-            # proceeds regardless).
-            _unregister_stage_session(services, session_id)
-            # The replacement is GATED: re-assert the toolchain (injection +
-            # readiness gate) so the fresh session is only created against a
-            # verified-CONNECTED bus. A bus that stays down fails the node
-            # HERE (McpBusUnavailable, loud, diagnosed) instead of spinning
-            # replacements.
-            _inject_toolchain(
-                services, role, why="session restart (reporting-channel outage)",
-                location=directory,
-            )
-            session_id = client.create_session(
-                title=stage_id,
-                directory=directory,
-                model=model,
-                permissions=permissions,
-                metadata={
-                    "pipeline_stage": stage_id,
-                    "session_key": key,
-                    "thread_id": thread_id,
-                    "kind": kind,
-                },
-            )
-            sessions[key] = session_id
-            # The registry is keyed by SESSION id: the replacement gets its
-            # own entry (the MCP server resolves every tool call through it).
-            _register_stage_session(
-                services,
-                thread_id,
-                session_id,
-                stage_id=stage_id,
-                stage_key=key,
-                kind=kind,
-                role=role,
-                run_id=run_id,
-            )
-            prompt_message_id = f"msg_pab_{uuid4().hex}" if run_id else None
-            _track_session(
-                services,
-                thread_id,
-                key,
-                session_id,
-                role,
-                run_id=run_id,
-                message_id=prompt_message_id,
-                model=model if isinstance(model, str) else None,
-            )
-            # A fresh session carries NO context: the FULL brief under the
-            # recycle note (never the continuation), with the worktree-state
-            # warning — the interrupted attempt's commits survive the
-            # replacement.
-            text = prompts.recycle_prompt(prompt)
-        except AgentSignalTimeout as exc:
-            notes = []
-            if stats["nudges"]:
-                notes.append(f"nudged {stats['nudges']}x while idle without a report")
-            if stats["restarts"]:
-                notes.append(
-                    f"restarted the session {stats['restarts']}x on reporting-channel outages"
+    # The wait/replace loop is wrapped so the holder is released on EVERY exit
+    # (the -1 safety net): success (the MCP server's release already deleted
+    # it, so this is a no-op), a timeout, a stop, or an unexpected error.
+    try:
+        while True:
+            if text is not None:
+                client.send_prompt(session_id, text, message_id=prompt_message_id)
+            # The wait is the SIGNAL, not the session: the agent reports through
+            # the pipeline MCP server (the tool call lands in the store); the
+            # deadline is the stage timeout — an idle session without a report is
+            # NOT done (the agent may have delegated the work away). The monitor
+            # is the wait's second witness: an idle session whose bus is DEAD
+            # cannot report at all (its catalog never refreshes) — the channel
+            # verdict replaces the session instead of burning the deadline.
+            monitor.bind(client, session_id)
+            try:
+                # The SHARED deadline rides every attempt: a replacement consumes
+                # the stage's remaining budget, it never resets it — and
+                # ``wait_secs`` stays the timeout message's number (the full
+                # stage cap, not "what was left").
+                payload = _wait_for_signal(
+                    services,
+                    thread_id,
+                    key,
+                    wait_secs,
+                    stage_id=stage_id,
+                    role=role,
+                    monitor=monitor,
+                    deadline=deadline,
                 )
-            if notes:
-                raise AgentSignalTimeout(
-                    f"{exc} — during the wait the channel monitor {' and '.join(notes)}"
-                ) from exc
-            raise
+                break
+            except McpChannelDown as exc:
+                stats["restarts"] += 1
+                log.warning(
+                    "stage '%s' (thread %s, session %s): the reporting channel is "
+                    "unusable while the session sits idle without a report — %s. "
+                    "Replacing the session (restart #%d; the stage's deadline is "
+                    "shared, never reset)",
+                    stage_id,
+                    thread_id,
+                    session_id,
+                    exc,
+                    stats["restarts"],
+                )
+                _discard_session(client, session_id)
+                # The replaced session's registry entry dies with it (hygiene —
+                # nothing else sweeps the registry; best effort, the replacement
+                # proceeds regardless).
+                _unregister_stage_session(services, session_id)
+                # The replacement is GATED: re-assert the toolchain (injection +
+                # readiness gate) so the fresh session is only created against a
+                # verified-CONNECTED bus. A bus that stays down fails the node
+                # HERE (McpBusUnavailable, loud, diagnosed) instead of spinning
+                # replacements.
+                _inject_toolchain(
+                    services, role, why="session restart (reporting-channel outage)",
+                    location=directory,
+                )
+                session_id = client.create_session(
+                    title=stage_id,
+                    directory=directory,
+                    model=model,
+                    permissions=permissions,
+                    metadata={
+                        "pipeline_stage": stage_id,
+                        "session_key": key,
+                        "thread_id": thread_id,
+                        "kind": kind,
+                    },
+                )
+                sessions[key] = session_id
+                # The registry is keyed by SESSION id: the replacement gets its
+                # own entry (the MCP server resolves every tool call through it).
+                _register_stage_session(
+                    services,
+                    thread_id,
+                    session_id,
+                    stage_id=stage_id,
+                    stage_key=key,
+                    kind=kind,
+                    role=role,
+                    run_id=run_id,
+                    model=model,
+                )
+                prompt_message_id = f"msg_pab_{uuid4().hex}" if run_id else None
+                _track_session(
+                    services,
+                    thread_id,
+                    key,
+                    session_id,
+                    role,
+                    run_id=run_id,
+                    message_id=prompt_message_id,
+                    model=model if isinstance(model, str) else None,
+                )
+                # A fresh session carries NO context: the FULL brief under the
+                # recycle note (never the continuation), with the worktree-state
+                # warning — the interrupted attempt's commits survive the
+                # replacement.
+                text = prompts.recycle_prompt(prompt)
+            except AgentSignalTimeout as exc:
+                notes = []
+                if stats["nudges"]:
+                    notes.append(f"nudged {stats['nudges']}x while idle without a report")
+                if stats["restarts"]:
+                    notes.append(
+                        f"restarted the session {stats['restarts']}x on reporting-channel outages"
+                    )
+                if notes:
+                    raise AgentSignalTimeout(
+                        f"{exc} — during the wait the channel monitor {' and '.join(notes)}"
+                    ) from exc
+                raise
+    finally:
+        # RELEASE (-1) safety net on EVERY wait-loop exit. The MCP server's
+        # release already deleted the holder on the success path, so this
+        # DELETE is a no-op there; a timeout / stop / error would otherwise
+        # leak +1 workload until the next sync.
+        _release_model_load(services, thread_id, role, key)
     if run_id:
         # The work is in hand: clear the intent marker (see above), keeping
         # the resolved model for live display until the next execution.

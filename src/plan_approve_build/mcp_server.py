@@ -23,6 +23,15 @@ Architecture (``mcp_signals.py`` carries the shared contract):
   under the authenticated user) and polled by the node via its store client.
   Neither side calls the other; a signal that lands while a node is dead
   survives for the re-enqueued run.
+- The SAME tool call frees the model's workload: a submit / ``report_error``
+  also RELEASES the calling session's holder in the internal model-load table
+  (``pipeline/model_load/<role>``, keyed ``<thread_id>/<stage_key>``) — the
+  table the auto-model resolver reads instead of probing OpenCode. The release
+  happens the instant the model reports (before its OpenCode session finishes
+  going idle) and exactly once per run (the registry entry's ``released_at``
+  stamp guards it), which is what closes the submit-window race: a model that
+  has reported is free to the next node even while its session is still "active"
+  to OpenCode. Best effort — a release failure never changes the tool's ack.
 - Auth: a shared Bearer token (``MCP_AUTH_TOKEN``) on the HTTP layer — it
   authenticates the OpenCode server; the session id ROUTES (correlation, not
   auth, per OpenCode's own guidance). Single-tenant posture: the store user
@@ -72,6 +81,7 @@ from plan_approve_build.mcp_signals import (
     LIST_ISSUES_DEFAULT_LIMIT,
     LIST_ISSUES_MAX_LIMIT,
     LIST_ISSUES_SEARCH_LIMIT,
+    MODEL_LOAD_NS,
     REGISTRY_NS,
     SESSION_META_KEY,
     STATUS_ERROR,
@@ -82,6 +92,7 @@ from plan_approve_build.mcp_signals import (
     event_channel,
     complete_payload,
     error_payload,
+    model_load_holder_key,
     now_iso,
     poke_message,
     waiting_payload,
@@ -143,6 +154,17 @@ class StoreClient:
         r = await self._http.put(
             "/store/items", json={"namespace": namespace, "key": key, "value": value}
         )
+        r.raise_for_status()
+
+    async def delete_item(self, namespace: list[str], key: str) -> None:
+        """Remove one store item (``DELETE /store/items`` — the same route the
+        queue worker and the dashboard's delete sweeps use). A 404 (already
+        gone) is NOT an error: the release is idempotent."""
+        r = await self._http.request(
+            "DELETE", "/store/items", json={"namespace": namespace, "key": key}
+        )
+        if r.status_code == 404:
+            return
         r.raise_for_status()
 
     async def search_items(self, namespace_prefix: list[str], limit: int) -> list[dict]:
@@ -374,18 +396,56 @@ async def _submit(
                 f"ERROR: the error report could not be escalated (store write "
                 f"failed: {_error_detail(exc)}). Retry the same tool call."
             )
-    # Stamp the one-shot guard AFTER the signal write succeeded (stage-submit
-    # tools only — report_error never stamps). Ordering matters: a failed
-    # signal write above returns "Retry the same tool call" with NO stamp, so
-    # the retry never meets the guard; a failed stamp here degrades to
-    # last-write-wins (the first report is never lost). The node's per-run
-    # re-registration rewrites this entry fresh, resetting the guard for the
-    # next round / retry / escalation restart.
-    if TOOL_KINDS.get(tool) is not None:
+    # RELEASE the model's workload (-1): a submit / report_error means this
+    # model's work is DONE — free it the INSTANT it reports, before its
+    # OpenCode session finishes going idle. That is the fix for the
+    # submit-window race: the next node's auto-resolution reads the internal
+    # holder table (never an OpenCode probe) and sees the model free. Exactly
+    # once per run — the registry entry's ``released_at`` stamp guards it (a
+    # duplicate submit is refused by the one-shot guard above; a repeated
+    # report_error and a submit-after-report_error all see the stamp and skip).
+    # Best effort: a release failure is logged and never changes the tool's ack
+    # or the signal path (the node's finally-release and the sync points
+    # reconcile).
+    should_release = (
+        isinstance(reg.get("model"), str)
+        and bool(str(reg.get("model")).strip())
+        and not reg.get("released_at")
+        and bool(reg.get("role"))
+        and bool(reg.get("thread_id"))
+        and bool(reg.get("stage_key"))
+    )
+    if should_release:
         try:
-            await store.put_item(
-                list(REGISTRY_NS), session_id, {**reg, "submitted_at": now_iso()}
+            await store.delete_item(
+                [*MODEL_LOAD_NS, str(reg.get("role"))],
+                model_load_holder_key(
+                    str(reg.get("thread_id")), str(reg.get("stage_key"))
+                ),
             )
+        except Exception as exc:  # noqa: BLE001 — best effort by design
+            log.warning(
+                "model-load release failed for session %s (%s): %s",
+                session_id,
+                tool,
+                exc,
+            )
+    # Stamp the registry AFTER the signal write succeeded. ``submitted_at`` is
+    # the one-shot guard (stage-submit tools only — report_error never stamps);
+    # ``released_at`` marks the workload released (submit OR report_error).
+    # Ordering matters: a failed signal write above returns "Retry the same
+    # tool call" with NO stamp, so the retry never meets the guard; a failed
+    # stamp here degrades to last-write-wins (the first report is never lost).
+    # The node's per-run re-registration rewrites this entry fresh, resetting
+    # both stamps for the next round / retry / escalation restart.
+    stamp: dict[str, Any] = {}
+    if TOOL_KINDS.get(tool) is not None:
+        stamp["submitted_at"] = now_iso()
+    if should_release:
+        stamp["released_at"] = now_iso()
+    if stamp:
+        try:
+            await store.put_item(list(REGISTRY_NS), session_id, {**reg, **stamp})
         except Exception as exc:  # noqa: BLE001 — best effort by design
             log.warning(
                 "guard stamp failed for session %s (%s): %s", session_id, tool, exc

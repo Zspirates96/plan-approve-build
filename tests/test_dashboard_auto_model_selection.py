@@ -28,6 +28,8 @@ the other dashboard changes are protected (see
   active-session re-check proxy are gone — while the thread page's delete
   still sweeps the legacy ``pipeline/model_warnings`` items, and the two
   deleted modules (the dismissal helper + the proxy route) stay deleted;
+- both delete paths sweep the thread's ``pipeline/model_load`` HOLDERS (key
+  prefix ``<thread_id>/``) so a deleted issue never leaks +1 model workload;
 - ``node-drawer.tsx``: the per-node model field's datalist offers the
   "auto" sentinel and the hint explains it (the system picks from the
   Settings priority list).
@@ -242,6 +244,32 @@ def test_thread_page_delete_sweeps_legacy_model_warning_dismissals() -> None:
     # The existing per-thread sweeps stay in the same function.
     for namespace in ("SESSIONS_NS", "OUTPUTS_NS", "NODES_NS", "EVENTS_NS"):
         assert f"removeSideItems({namespace})" in segment, namespace
+
+
+def test_delete_paths_sweep_this_threads_model_load_holders() -> None:
+    """Both delete paths retire the deleted thread's model-load HOLDERS (the
+    auto-model resolver's load table): pipeline holders are keyed
+    ``<thread_id>/<stage_key>`` under each role's sub-namespace, so the sweep
+    matches the KEY prefix ``<thread_id>/`` — external holders of foreign
+    sessions are left to the issue-creation/restart sync. A leaked holder
+    would keep +1 workload on a model until the next sync."""
+    source = _ISSUES_PAGE.read_text(encoding="utf-8")
+    start = source.index("async function deleteThreadSafely")
+    end = source.index("async function confirmDelete", start)
+    segment = source[start:end]
+    assert re.search(r'\[\s*"pipeline",\s*"model_load"\s*\]', segment), segment
+    assert re.search(r"holderPrefix = `\$\{threadId\}/`", segment), segment
+    assert "item.key.startsWith(holderPrefix)" in segment
+
+    page = _THREAD_PAGE.read_text(encoding="utf-8")
+    assert re.search(
+        r'const MODEL_LOAD_NS = \[\s*"pipeline",\s*"model_load"\s*\]', page
+    ), page
+    start = page.index("async function deleteIssue")
+    end = page.index("const values = state?.values ?? {}", start)
+    segment = page[start:end]
+    assert "storeSearch(MODEL_LOAD_NS, 500)" in segment, segment
+    assert "item.key.startsWith(holderPrefix)" in segment
 
 
 def test_the_warning_machinery_modules_stay_deleted() -> None:

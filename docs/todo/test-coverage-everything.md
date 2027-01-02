@@ -28,8 +28,8 @@ suite's defining property: `uv run pytest` stays green server-free.
 | `tests/test_graph.py` | The orchestration machinery — `MemorySaver` checkpointer + mocked OpenCode/GitHub: approve/reject loops, the pr gate, escalation decisions, the automatic loops + caps, the MCP signal bus + Redis wake-up, shell-stage sessions, crash recovery, the deploy sync, worktree naming/cleanup, the permission fence, prompt overrides, model resolution |
 | `tests/test_pipeline.py` | Schema + compiler + factory: config validation, merge-node wiring, agent-reported shell commands, services loading, the pin lifecycle |
 | `tests/test_queue.py` | The FIFO dispatcher tick-by-tick over `httpx.MockTransport`: ordering, slots, concurrency, pause, poison pills, the zombie sweep, the agent-error pass |
-| `tests/test_mcp_server.py` | The pipeline MCP server: registry resolution, kind validation, the one-shot guard, the publisher, the bearer auth, tool schemas/descriptions |
-| `tests/test_auto_model.py` | The `"auto"` model sentinel: in-use + availability probes, least-loaded fallback |
+| `tests/test_mcp_server.py` | The pipeline MCP server: registry resolution, kind validation, the one-shot guard, the model-load release on submit/error (exactly once), the publisher, the bearer auth, tool schemas/descriptions |
+| `tests/test_auto_model.py` | The `"auto"` model sentinel: the internal holder-table load read (no per-resolution OpenCode probe), availability probes, least-loaded fallback, and the issue-creation/restart `sync_model_load` |
 | `tests/test_node_metadata.py` | Node metadata shape |
 | `tests/test_default_fixture.py` | Drift guard: `dashboard/lib/default-pipeline.json` vs the Python `DEFAULT_PIPELINE_CONFIG` |
 | `tests/test_dashboard_*.py` (13 files) | **Dashboard source pinning**: Python tests that read the dashboard's TypeScript source and assert expected patterns (attempt counts, auto-model selection, card styles, pipeline labels, output copy, notification sound, thread config resolution, decision changes / status, escalation and PR-merge bypass, session-link tokens) — string-level guards, NOT behavior tests |
