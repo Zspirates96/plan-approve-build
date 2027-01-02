@@ -271,6 +271,29 @@ function strandedGuidance(action: string): string {
   }`;
 }
 
+/** True when the thread has ANY ACTIVE run (a ``running``/``pending`` row —
+ * the same runs-endpoint read the dequeue race-check and decide()'s
+ * residual-race check use). Issue #14's discriminator: a decision-point
+ * interrupt WITH an active run is the "decision executing" phase — the
+ * dispatcher consumed the DECISION item (or an immediate stream resumed
+ * the thread) and the resume run is replaying the decision node while the
+ * checkpoint still serves the pre-decision interrupt. The thread page's
+ * executing-phase classification and decide()'s active-run refusal both
+ * read it (defense in depth: a decision written during the window could
+ * be pruned by the dispatcher — 409/status guard — and lost without a
+ * trace). A failed fetch degrades to false — the queued receipt and the
+ * worker's own guards remain the backstop. */
+async function threadHasActiveRun(threadId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/aegra/threads/${threadId}/runs`);
+    if (!res.ok) return false;
+    const runs = (await res.json()) as { status?: string }[];
+    return runs.some((r) => r.status === "running" || r.status === "pending");
+  } catch {
+    return false;
+  }
+}
+
 interface StageModelSource {
   stage: string;
   model: string;
@@ -339,6 +362,16 @@ const PAUSE_FIRST_GUIDANCE =
  * claimed as a clean change). */
 const DECISION_RACE_GUIDANCE =
   "The dispatcher resumed the issue with the previous decision just before your change landed — Stop the running node or handle the issue from its current state.";
+
+/** The active-run refusal (issue #14 — defense in depth): the executing
+ * window hides the decision controls, but a click landing in the race
+ * (before the executing treatment renders) or a second tab could still
+ * write a decision the dispatcher later prunes (409/status guard) — lost
+ * without a trace. Refuse at the one place every decision passes through,
+ * mirroring the pause-first protocol's shape: the pipeline is already
+ * resuming with the registered decision; wait for it to settle. */
+const DECISION_EXECUTING_GUIDANCE =
+  "The pipeline is resuming with your registered decision — wait for it to settle before deciding again.";
 
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
@@ -410,6 +443,36 @@ export default function ThreadDetailPage() {
   // pending interrupt would otherwise freeze it) so the banner flips live
   // when the dispatcher resumes it.
   const decisionQueuedRef = useRef(false);
+  // Issue #14 — the "decision EXECUTING" phase: a decision-point interrupt
+  // (gate OR escalation) is visible WHILE the thread's latest run is
+  // ACTIVE — the dispatcher consumed the DECISION item (or an immediate
+  // stream resumed the thread) and the run is replaying the decision node,
+  // but the state endpoint keeps serving the PRE-decision checkpoint
+  // (LangGraph commits a node's updates when the node RETURNS; a restart's
+  // in-place workspace reset is several shell round-trips — the window is
+  // WIDE). Classified from SERVER TRUTH (the runs endpoint + the state) in
+  // the banner effect below, so every entry path lands here without
+  // transition bookkeeping: queued consumption after the item is gone, the
+  // edit-issue immediate restart (a fresh page mount inside the window),
+  // and a second tab opened mid-window. Carries the chosen action (the
+  // item's payload while it lingers, else the last action REGISTERED for
+  // this thread) to name the executing banner.
+  const [decisionExecuting, setDecisionExecuting] = useState<{
+    action: string | null;
+  } | null>(null);
+  // The same flag as a REF (mirroring decisionQueuedRef's role in the
+  // poller): the executing window must keep the poller alive — the stale
+  // interrupt would otherwise freeze it — so the page flips itself the
+  // moment the post-decision checkpoint lands, with no manual reload.
+  const decisionExecutingRef = useRef(false);
+  // The last decision action registered/seen for a thread — the executing
+  // banner's fallback label once the dispatcher has deleted the item (the
+  // receipt's action must not die with it: the card would otherwise
+  // re-arm as if no decision had ever been made). Per-thread keyed, like
+  // the other per-thread refs.
+  const registeredDecisionRef = useRef<{ thread: string; action: string } | null>(
+    null,
+  );
   // Whether the QUEUE is stopped (pipeline/meta -> queue_paused — the same
   // flag the worker reads, the Issues page's Stop button writes, AND the
   // decision-registered banner's toggle writes (issue #46)): the queued
@@ -481,7 +544,10 @@ export default function ThreadDetailPage() {
   // until it is queued/started — the enqueue's own refresh covers the
   // handover). A QUEUED thread keeps the poller alive: the dispatcher's run
   // checkpoints flip the status the moment a slot frees, and the page should
-  // show it live.
+  // show it live. A DECISION-EXECUTING thread (issue #14 — the dispatcher
+  // consumed the item and the resume run is mid-flight while the stale
+  // checkpoint still carries the interrupt) keeps it alive too, so the page
+  // flips itself the moment the post-decision checkpoint lands.
   useEffect(() => {
     refresh();
     pollRef.current = setInterval(() => {
@@ -490,6 +556,7 @@ export default function ThreadDetailPage() {
         const running =
           actingRef.current ||
           decisionQueuedRef.current ||
+          decisionExecutingRef.current ||
           (cur &&
             cur.next.length > 0 &&
             cur.interrupts.length === 0 &&
@@ -515,8 +582,10 @@ export default function ThreadDetailPage() {
   // "position N of M" always matches the Issues page's queue ranks) and this
   // thread's spot found. A decision-queued thread's banner shows only while
   // its queue item carries a resume payload (the dispatcher deletes the
-  // item the moment it resumes the thread). Anything else (stale state from
-  // a thread switch, or a status without a banner) shows the defaults.
+  // item the moment it resumes the thread). A decision-point shape
+  // additionally classifies into the issue-#14 "decision executing" phase
+  // (see below). Anything else (stale state from a thread switch, or a
+  // status without a banner) shows the defaults.
   useEffect(() => {
     const st = state?.values?.status ?? "";
     const isQueued = st === "queued";
@@ -529,6 +598,8 @@ export default function ThreadDetailPage() {
       setQueuePaused(false);
       setDecisionQueued(null);
       decisionQueuedRef.current = false;
+      setDecisionExecuting(null);
+      decisionExecutingRef.current = false;
       return;
     }
     let cancelled = false;
@@ -537,6 +608,12 @@ export default function ThreadDetailPage() {
       setQueuePaused(false);
       setDecisionQueued(null);
       decisionQueuedRef.current = false;
+      setDecisionExecuting(null);
+      decisionExecutingRef.current = false;
+    };
+    const stopExecuting = () => {
+      setDecisionExecuting(null);
+      decisionExecutingRef.current = false;
     };
     (async () => {
       try {
@@ -571,6 +648,7 @@ export default function ThreadDetailPage() {
           setQueuePosition(spot);
           setDecisionQueued(null);
           decisionQueuedRef.current = false;
+          stopExecuting();
           return;
         }
         if (!isDeciding) {
@@ -578,6 +656,7 @@ export default function ThreadDetailPage() {
           setQueuePosition(null);
           setDecisionQueued(null);
           decisionQueuedRef.current = false;
+          stopExecuting();
           return;
         }
         // Paused at a decision point: the banner shows ONLY while the item
@@ -590,8 +669,70 @@ export default function ThreadDetailPage() {
               (found.value as { resume?: unknown } | null)?.resume,
             )
           : null;
+        // Issue #14 — the EXECUTING phase takes precedence over BOTH the
+        // registered receipt and the undecided card: a decision-point
+        // interrupt WITH an ACTIVE run is a resume in flight — the thread
+        // cannot legitimately wait for a decision while a run computes, so
+        // the interrupt is a stale checkpoint mid-resume (the run replays
+        // the decision node; the checkpoint keeps serving the pre-decision
+        // interrupt until the node RETURNS). The runs read is the
+        // discriminator: an item that briefly outlives a successful
+        // dispatch is stale pending deletion (EXECUTING wins over the
+        // receipt), and an item pruned WITHOUT a run (kind mismatch /
+        // stranded / 409) leaves the UNDECIDED card for a fresh decision —
+        // the worker's contract that the page re-renders the CURRENT card.
+        if (await threadHasActiveRun(threadId)) {
+          if (cancelled) return;
+          // The executing banner's label: the item's payload while it
+          // lingers, else the last action seen for THIS thread (the
+          // dispatcher deletes the item the moment the run is created —
+          // the chosen action must not die with it).
+          if (decision) {
+            registeredDecisionRef.current = {
+              thread: threadId,
+              action: decision.action,
+            };
+          }
+          const remembered =
+            registeredDecisionRef.current?.thread === threadId
+              ? registeredDecisionRef.current.action
+              : null;
+          setDecisionExecuting({ action: decision?.action ?? remembered });
+          decisionExecutingRef.current = true;
+          return;
+        }
+        if (cancelled) return;
+        // Bounded re-check before flipping back: a run row can lag the
+        // dispatch by milliseconds, so a just-registered decision whose run
+        // row has not landed yet must not flash the UNDECIDED card. Re-read
+        // the runs once after a short beat; only a STILL-absent run means
+        // the item was pruned (or the registration is long stale) — the
+        // card falls back for a fresh decision. Never show "executing"
+        // without an active run beyond this window.
+        if (!decision && registeredDecisionRef.current?.thread === threadId) {
+          await new Promise((r) => setTimeout(r, 600));
+          if (cancelled) return;
+          if (await threadHasActiveRun(threadId)) {
+            setDecisionExecuting({
+              action: registeredDecisionRef.current?.action ?? null,
+            });
+            decisionExecutingRef.current = true;
+            return;
+          }
+        }
         setDecisionQueued(decision && spot ? { ...spot, decision } : null);
         decisionQueuedRef.current = !!decision && spot !== null;
+        // Remember the registered action for THIS thread: the executing
+        // phase's label fallback (the dispatcher deletes the item the
+        // moment the run is created) and the bounded re-check above both
+        // key on it.
+        if (decision) {
+          registeredDecisionRef.current = {
+            thread: threadId,
+            action: decision.action,
+          };
+        }
+        stopExecuting();
       } catch {
         // A store blip defaults to not paused — the worker's own tolerance
         // (missing/malformed flag = dispatch normally).
@@ -1106,6 +1247,17 @@ export default function ThreadDetailPage() {
       decisionChange = await decisionIsRegistered();
       if (decisionChange && !(await queueIsStopped())) {
         rejection = { status: 0, body: PAUSE_FIRST_GUIDANCE };
+      }
+      // Active-run refusal (issue #14): a decision-point interrupt with an
+      // ACTIVE run is the executing window — the pipeline is already
+      // resuming with the registered decision, and a decision written now
+      // could be pruned by the dispatcher (409/status guard) and lost
+      // without a trace. Applies to EVERY decision kind (a resume against
+      // a busy thread 409s anyway). FRESH read, same shape as the
+      // pause-first gate above — a refusal must never rewrite the pin or
+      // write the queue item.
+      if (!rejection && (await threadHasActiveRun(threadId))) {
+        rejection = { status: 0, body: DECISION_EXECUTING_GUIDANCE };
       }
       // Model override on escalation: rewrite this thread's pinned config
       // snapshot (agent stages' work.model) BEFORE re-queueing/resuming —
@@ -2091,18 +2243,24 @@ export default function ThreadDetailPage() {
         </p>
       )}
 
-      {/* Live status for screen readers while a decision runs or is waiting
-       * for a slot after it was registered. */}
+      {/* Live status for screen readers while a decision executes, runs, or
+       * is waiting for a slot after it was registered. */}
       <p aria-live="polite" className="visually-hidden">
         {acting
           ? actingLabel ?? "Running"
-          : decisionQueued
-            ? `Decision registered: ${decisionActionLabel(
-                decisionQueued.decision.action,
-              )}. Queued at position ${decisionQueued.position} of ${
-                decisionQueued.total
-              }.`
-            : ""}
+          : decisionExecuting
+            ? `Decision executing${
+                decisionExecuting.action
+                  ? `: ${decisionActionLabel(decisionExecuting.action)}`
+                  : ""
+              }. The pipeline is resuming your decision.`
+            : decisionQueued
+              ? `Decision registered: ${decisionActionLabel(
+                  decisionQueued.decision.action,
+                )}. Queued at position ${decisionQueued.position} of ${
+                  decisionQueued.total
+                }.`
+              : ""}
       </p>
 
       <StageIndicator
@@ -2120,6 +2278,7 @@ export default function ThreadDetailPage() {
         queuePosition={queuePosition}
         queuePaused={queuePaused}
         decisionQueued={decisionQueued}
+        decisionExecuting={decisionExecuting}
         onStopQueue={() => void dequeueThread()}
         onStartNow={() => void startThreadNow()}
         onToggleQueuePause={() => void toggleQueuePause()}
@@ -2273,10 +2432,26 @@ export default function ThreadDetailPage() {
           nodeMarker.run === stageAttempts + 1
             ? nodeMarker
             : null;
-        // A registered decision no longer needs attention: the gate/escalation
-        // panels drop their warning treatment and name the queued action.
+        // A registered OR executing decision no longer needs attention: the
+        // gate/escalation panels drop their warning treatment and name the
+        // decision's action (issue #14: the executing window must read as
+        // "being executed", never as a fresh request — the receipt dying
+        // with the queue item is what re-armed the card in the glitch).
+        const decisionLabel = decisionQueued
+          ? `decision registered: ${decisionActionLabel(
+              decisionQueued.decision.action,
+            )}`
+          : decisionExecuting
+            ? `decision executing: ${
+                decisionExecuting.action
+                  ? decisionActionLabel(decisionExecuting.action)
+                  : "…"
+              }`
+            : null;
         const needsDecision =
-          (pending || isSubject || isEscalationSource) && !decisionQueued;
+          (pending || isSubject || isEscalationSource) &&
+          !decisionQueued &&
+          !decisionExecuting;
         const border = needsDecision
           ? "border-warning/60"
           : (pending || isSubject || isEscalationSource)
@@ -2299,17 +2474,13 @@ export default function ThreadDetailPage() {
               {pending && (
                 <span
                   className={`ms-2 text-xs font-medium ${
-                    decisionQueued ? "text-muted-foreground" : "text-warning"
+                    decisionLabel ? "text-muted-foreground" : "text-warning"
                   }`}
                 >
-                  {decisionQueued
-                    ? `decision registered: ${decisionActionLabel(
-                        decisionQueued.decision.action,
-                      )}`
-                    : "awaiting decision"}
+                  {decisionLabel ?? "awaiting decision"}
                 </span>
               )}
-              {isSubject && !decisionQueued && (
+              {isSubject && !decisionQueued && !decisionExecuting && (
                 <span className="ms-2 text-xs font-medium text-warning">
                   up for review at {pendingGateId}
                 </span>
@@ -2317,14 +2488,10 @@ export default function ThreadDetailPage() {
               {isEscalationSource && (
                 <span
                   className={`ms-2 text-xs font-medium ${
-                    decisionQueued ? "text-muted-foreground" : "text-warning"
+                    decisionLabel ? "text-muted-foreground" : "text-warning"
                   }`}
                 >
-                  {decisionQueued
-                    ? `decision registered: ${decisionActionLabel(
-                        decisionQueued.decision.action,
-                      )}`
-                    : "escalation source"}
+                  {decisionLabel ?? "escalation source"}
                 </span>
               )}
               {isFailed && (
@@ -2595,6 +2762,7 @@ export default function ThreadDetailPage() {
                         attempts={values.attempts}
                         currentModel={currentModel ?? undefined}
                         queuedDecision={decisionQueued}
+                        decisionExecuting={decisionExecuting}
                         mergeOnApprove={
                           stageList[stageList.indexOf(stage) - 1]?.kind === "pr"
                         }
@@ -3218,6 +3386,7 @@ function StageIndicator({
   queuePosition,
   queuePaused,
   decisionQueued,
+  decisionExecuting,
   onStopQueue,
   onStartNow,
   onToggleQueuePause,
@@ -3247,6 +3416,13 @@ function StageIndicator({
     position: number;
     total: number;
   } | null;
+  /** Issue #14 — the decision is EXECUTING: the dispatcher consumed the
+   * queue item (or an immediate stream resumed the thread) and the resume
+   * run is replaying the decision node, while the state still carries the
+   * pre-decision interrupt. The interrupt banners take over with the
+   * NEUTRAL executing treatment (the action named, no danger/warning
+   * palette, no controls — the pipeline is working, nothing waits). */
+  decisionExecuting: { action: string | null } | null;
   onStopQueue: () => void;
   onStartNow: () => void;
   /** Stop / resume the WHOLE queue from the decision-registered banner
@@ -3380,6 +3556,33 @@ function StageIndicator({
     const pausedSuffix = queuePaused
       ? " The queue is stopped, so nothing resumes until you resume the queue."
       : "";
+    // Issue #14 — the EXECUTING treatment: the decision is being executed
+    // (a run is resuming the thread while the state still carries the
+    // pre-decision interrupt). The banner takes over with the NEUTRAL
+    // registered-decision surface — check icon, no danger/warning palette,
+    // the action named — and carries NO controls: the pipeline is working,
+    // nothing is waiting, and a decision written during the window could
+    // be pruned by the dispatcher and lost without a trace.
+    if (decisionExecuting) {
+      const execLabel = decisionExecuting.action
+        ? decisionActionLabel(decisionExecuting.action)
+        : null;
+      return (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+          <IconCheckCircle
+            size={14}
+            className="shrink-0 text-success"
+            aria-hidden="true"
+          />
+          <span className="min-w-0">
+            <span className="font-medium text-foreground">
+              Decision executing{execLabel ? `: ${execLabel}` : ""}
+            </span>{" "}
+            — the pipeline is resuming your decision.
+          </span>
+        </div>
+      );
+    }
     if (decisionQueued) {
       const label = decisionActionLabel(decisionQueued.decision.action);
       return (

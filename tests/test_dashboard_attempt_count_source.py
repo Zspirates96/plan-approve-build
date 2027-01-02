@@ -13,6 +13,7 @@ source-level check keeps the contract pinned when that gate is closed:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
@@ -33,7 +34,10 @@ def test_escalation_card_renders_attempts_and_retry_label() -> None:
     assert ", after ${attemptCount}" in src
     assert "payload.round" not in src
     assert "exceeded the retry cap" in src
-    assert "            Retry\n          </button>" in src
+    # The primary action's label is "Retry" (the contract), whitespace-
+    # tolerant: the controls are wrapped in the executing-phase conditional,
+    # so their indentation is not the contract.
+    assert re.search(r">\s*Retry\s*</button>", src)
     assert 'decide("continue")' in src
     assert 'export type EscalationAction = "continue"' in src
 

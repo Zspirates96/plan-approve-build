@@ -3,8 +3,8 @@
 import { useState } from "react";
 import { IconAlertTriangle, IconCheckCircle } from "./icons";
 import { CuratedModelSelect } from "./model-select";
-import { DecisionRegisteredNote, type QueuedDecisionPosition } from "./decision-registered";
-import type { QueuedDecision } from "@/lib/queue";
+import { DecisionExecutingNote, DecisionRegisteredNote, type QueuedDecisionPosition } from "./decision-registered";
+import { decisionActionLabel, type QueuedDecision } from "@/lib/queue";
 
 export type EscalationAction = "continue" | "restart" | "cancel" | "done";
 
@@ -33,6 +33,16 @@ interface EscalationCardProps {
    * overwrite while the dispatcher could consume the item; the banner's
    * stop/resume toggle is the protocol's first step). */
   queuedDecision?: (QueuedDecisionPosition & { decision: QueuedDecision }) | null;
+  /** Issue #14 — the EXECUTING phase: the decision was chosen AND the
+   * pipeline is executing it (the dispatcher consumed the queue item / an
+   * immediate stream resumed the thread, and the state still carries the
+   * pre-decision interrupt). The card renders on the NEUTRAL registered-
+   * decision surface and HIDES its controls for the duration — a decision
+   * written during the window could be pruned by the dispatcher (409/
+   * status guard) and lost without a trace. ``action`` names the executing
+   * decision when known (the queue item's payload, else the last action
+   * registered for the thread). */
+  decisionExecuting?: { action: string | null } | null;
   /** Kind of the stage the escalation came from (verify/deploy get the
    * shell-retry UI; agent stages keep the model + feedback block). */
   sourceKind?: string;
@@ -109,6 +119,7 @@ export function EscalationCard({
   attempts,
   currentModel,
   queuedDecision = null,
+  decisionExecuting = null,
   sourceKind,
   sourceCommand,
   onDecide,
@@ -118,6 +129,14 @@ export function EscalationCard({
   const [confirmDone, setConfirmDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Issue #14 — the executing phase: the decision is being executed (a run
+  // is resuming the thread). The card takes the NEUTRAL registered-
+  // decision treatment and hides its controls for the duration.
+  const executing = decisionExecuting !== null;
+  const executingLabel =
+    decisionExecuting?.action != null
+      ? decisionActionLabel(decisionExecuting.action)
+      : null;
   // Shell-stage sources (verify/deploy) retry with a COMMAND, not an agent:
   // they get the command input instead of the model + feedback block.
   const shellSource = sourceKind === "verify" || sourceKind === "deploy";
@@ -184,21 +203,25 @@ export function EscalationCard({
   return (
     <div
       className={`entry-rise rounded-lg border bg-card p-4 ${
-        queuedDecision ? "border-border" : "border-danger/50"
+        queuedDecision || executing ? "border-border" : "border-danger/50"
       }`}
       data-interrupt-id={interruptId}
     >
       <h2
         className={`mb-1 flex items-center gap-2 text-sm font-semibold ${
-          queuedDecision ? "text-foreground" : "text-danger"
+          queuedDecision || executing ? "text-foreground" : "text-danger"
         }`}
       >
-        {queuedDecision ? (
+        {queuedDecision || executing ? (
           <IconCheckCircle size={15} className="text-success" aria-hidden="true" />
         ) : (
           <IconAlertTriangle size={15} />
         )}
-        {queuedDecision ? "Escalation decision registered" : "Escalated — your call"}
+        {executing
+          ? `Escalation decision executing${executingLabel ? `: ${executingLabel}` : ""}`
+          : queuedDecision
+            ? "Escalation decision registered"
+            : "Escalated — your call"}
       </h2>
       <p className="mb-1 text-xs text-muted-foreground">
         Escalated from{" "}
@@ -208,188 +231,198 @@ export function EscalationCard({
         {typeof attemptCount === "number" && attemptCount > 0
           ? `, after ${attemptCount} ${attemptCount === 1 ? "attempt" : "attempts"}`
           : ""}.
-        {queuedDecision
-          ? " Your decision is registered; the pipeline resumes when a slot frees."
-          : " The pipeline is paused until you choose."}
+        {executing
+          ? " Your decision is being executed — the pipeline is resuming."
+          : queuedDecision
+            ? " Your decision is registered; the pipeline resumes when a slot frees."
+            : " The pipeline is paused until you choose."}
       </p>
       {reasonText(payload) && (
         <p
           className={`mb-3 text-xs font-medium ${
-            queuedDecision ? "text-muted-foreground" : "text-danger"
+            queuedDecision || executing ? "text-muted-foreground" : "text-danger"
           }`}
         >
           {reasonText(payload)}
         </p>
       )}
-      {queuedDecision && (
+      {executing ? (
         <div className="mb-3">
-          <DecisionRegisteredNote {...queuedDecision} />
-        </div>
-      )}
-
-      {/* Retry settings: shell sources (verify/deploy) get a command
-          override; agent sources the model picker + feedback (as before). */}
-      <div className="mb-3 space-y-2 rounded border border-border bg-muted/50 px-3 py-2">
-        {shellSource ? (
-          <div>
-            <label
-              htmlFor="esc-command"
-              className="mb-1 block text-xs font-medium text-muted-foreground"
-            >
-              Command for the retry
-            </label>
-            <input
-              id="esc-command"
-              type="text"
-              value={command}
-              onChange={(e) => setCommand(e.target.value)}
-              placeholder="The CI command to re-run"
-              className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
-            />
-            <p className="mt-1 text-xs text-muted-foreground">
-              The command the retry runs instead of the configured one
-              {sourceCommand ? ` (currently: ${sourceCommand})` : ""}.
-            </p>
-          </div>
-        ) : (
-          <>
-            <div>
-              <label
-                htmlFor="esc-model"
-                className="mb-1 block text-xs font-medium text-muted-foreground"
-              >
-                Model for the retry
-              </label>
-              <CuratedModelSelect
-                id="esc-model"
-                value={model}
-                onChange={setModel}
-                disabled={busy}
-                currentModel={currentModel}
-              />
-              <p className="mt-1 text-xs text-muted-foreground">
-                Applied to the agent stages of this issue&apos;s config (retry &amp;
-                restart); the retried session is recreated on it.
-              </p>
-            </div>
-            <div>
-              <label
-                htmlFor="esc-feedback"
-                className="mb-1 block text-xs font-medium text-muted-foreground"
-              >
-                Feedback for the retry
-              </label>
-              <textarea
-                id="esc-feedback"
-                value={feedback}
-                onChange={(e) => setFeedback(e.target.value)}
-                placeholder="What must the retry address? (the implement stage picks it up)"
-                rows={2}
-                className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
-              />
-            </div>
-          </>
-        )}
-      </div>
-
-      {error && (
-        <p role="alert" className="mb-2 flex items-center gap-1.5 text-sm text-danger">
-          <IconAlertTriangle size={14} />
-          {error}
-        </p>
-      )}
-
-      {confirmDone ? (
-        <div className="space-y-2">
-          <p className="text-sm">
-            Mark this issue done? The pipeline counts it complete — the worktree
-            is removed, the branch is retained.
-          </p>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => setConfirmDone(false)}
-              className="rounded border border-border-strong px-4 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Keep
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide("done")}
-              className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
-            >
-              {busy ? "Working…" : "Yes, mark done"}
-            </button>
-          </div>
-        </div>
-      ) : confirmCancel ? (
-        <div className="space-y-2">
-          <p className="text-sm text-danger">
-            Cancel this issue? The history is kept and it leaves the attention list.
-          </p>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => setConfirmCancel(false)}
-              className="rounded border border-border-strong px-4 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Keep
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void decide("cancel")}
-              className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-danger-foreground disabled:opacity-60"
-            >
-              {busy ? "Working…" : "Yes, cancel"}
-            </button>
-          </div>
+          <DecisionExecutingNote action={decisionExecuting?.action ?? null} />
         </div>
       ) : (
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void decide("continue")}
-            title="Retry the stage that triggered this escalation (manual escalations return to the gate)"
-            className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
-          >
-            Retry
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void decide("restart")}
-            title="Full reset — re-run the pipeline from the first stage"
-            className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
-          >
-            Restart pipeline
-          </button>
-          <button
-            type="button"
-            onClick={onEditIssue}
-            className="rounded border border-accent/60 px-4 py-1.5 text-sm font-medium text-accent hover:bg-accent/10"
-          >
-            Edit issue &amp; restart
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setConfirmDone(true)}
-            title="Mark the issue done — the pipeline counts it complete (worktree removed, branch retained)"
-            className="rounded border border-accent/60 px-4 py-1.5 text-sm font-medium text-accent hover:bg-accent/10 disabled:opacity-60"
-          >
-            Mark done
-          </button>
-          <button
-            type="button"
-            onClick={() => setConfirmCancel(true)}
-            className="ms-auto rounded border border-danger/50 px-4 py-1.5 text-sm font-medium text-danger hover:bg-danger/10"
-          >
-            Cancel issue
-          </button>
+        <>
+        {queuedDecision && (
+          <div className="mb-3">
+            <DecisionRegisteredNote {...queuedDecision} />
+          </div>
+        )}
+
+        {/* Retry settings: shell sources (verify/deploy) get a command
+            override; agent sources the model picker + feedback (as before). */}
+        <div className="mb-3 space-y-2 rounded border border-border bg-muted/50 px-3 py-2">
+          {shellSource ? (
+            <div>
+              <label
+                htmlFor="esc-command"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
+                Command for the retry
+              </label>
+              <input
+                id="esc-command"
+                type="text"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder="The CI command to re-run"
+                className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
+              />
+              <p className="mt-1 text-xs text-muted-foreground">
+                The command the retry runs instead of the configured one
+                {sourceCommand ? ` (currently: ${sourceCommand})` : ""}.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div>
+                <label
+                  htmlFor="esc-model"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
+                  Model for the retry
+                </label>
+                <CuratedModelSelect
+                  id="esc-model"
+                  value={model}
+                  onChange={setModel}
+                  disabled={busy}
+                  currentModel={currentModel}
+                />
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Applied to the agent stages of this issue&apos;s config (retry &amp;
+                  restart); the retried session is recreated on it.
+                </p>
+              </div>
+              <div>
+                <label
+                  htmlFor="esc-feedback"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
+                  Feedback for the retry
+                </label>
+                <textarea
+                  id="esc-feedback"
+                  value={feedback}
+                  onChange={(e) => setFeedback(e.target.value)}
+                  placeholder="What must the retry address? (the implement stage picks it up)"
+                  rows={2}
+                  className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
+                />
+              </div>
+            </>
+          )}
         </div>
+
+        {error && (
+          <p role="alert" className="mb-2 flex items-center gap-1.5 text-sm text-danger">
+            <IconAlertTriangle size={14} />
+            {error}
+          </p>
+        )}
+
+        {confirmDone ? (
+          <div className="space-y-2">
+            <p className="text-sm">
+              Mark this issue done? The pipeline counts it complete — the worktree
+              is removed, the branch is retained.
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDone(false)}
+                className="rounded border border-border-strong px-4 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("done")}
+                className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+              >
+                {busy ? "Working…" : "Yes, mark done"}
+              </button>
+            </div>
+          </div>
+        ) : confirmCancel ? (
+          <div className="space-y-2">
+            <p className="text-sm text-danger">
+              Cancel this issue? The history is kept and it leaves the attention list.
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmCancel(false)}
+                className="rounded border border-border-strong px-4 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+              >
+                Keep
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void decide("cancel")}
+                className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-danger-foreground disabled:opacity-60"
+              >
+                {busy ? "Working…" : "Yes, cancel"}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide("continue")}
+              title="Retry the stage that triggered this escalation (manual escalations return to the gate)"
+              className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide("restart")}
+              title="Full reset — re-run the pipeline from the first stage"
+              className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+            >
+              Restart pipeline
+            </button>
+            <button
+              type="button"
+              onClick={onEditIssue}
+              className="rounded border border-accent/60 px-4 py-1.5 text-sm font-medium text-accent hover:bg-accent/10"
+            >
+              Edit issue &amp; restart
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmDone(true)}
+              title="Mark the issue done — the pipeline counts it complete (worktree removed, branch retained)"
+              className="rounded border border-accent/60 px-4 py-1.5 text-sm font-medium text-accent hover:bg-accent/10 disabled:opacity-60"
+            >
+              Mark done
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmCancel(true)}
+              className="ms-auto rounded border border-danger/50 px-4 py-1.5 text-sm font-medium text-danger hover:bg-danger/10"
+            >
+              Cancel issue
+            </button>
+          </div>
+        )}
+        </>
       )}
     </div>
   );
