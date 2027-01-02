@@ -882,6 +882,209 @@ def test_escalation_continue_keeps_the_failure_state():
     assert result["stage_error"] == {"node": "implement", "error": "boom"}
 
 
+# Issue #17: the TERMINAL clean-state contract — the escalation's cancel and
+# done branches clear the SAME per-stage failure/evidence set the restart
+# clears (issue #16, the shared ``_CLEAN_STATE_RESET``) plus ``retry_command``:
+# a closed issue must render as CLOSED / COMPLETE, never as the failed run.
+# The seed-and-clear sweep below mirrors the issue-#16 restart sweep.
+_TERMINAL_CLEAN_STATE_FIELDS = (
+    "stage_error",
+    "escalation",
+    "stop_request",
+    "retry_command",
+    "verify_status",
+    "review_status",
+    "test_status",
+    "merge_outcome",
+    "pr_outcome",
+    "conflict",
+    "test_findings",
+    "review_findings",
+    "verify_output",
+    "verify_command",
+    "verify_exit",
+    "verify_command_hint",
+    "deploy_command_hint",
+    "implement_summary",
+    "implement_commit_url",
+    "review_summary",
+    "test_output",
+    "deploy_output",
+    "deploy_command",
+    "pr_number",
+    "pr_url",
+    "pr_description",
+)
+
+
+def _stale_stage_state() -> dict:
+    """The stale per-stage state of the run that escalated BEFORE a terminal
+    decision — the same seed the issue-#16 restart sweep uses (plus
+    ``retry_command``): none of these fields is written by anything after a
+    terminal decision, so they only go clean when the DECISION itself clears
+    them."""
+    return {
+        "stage_error": {"node": "implement", "error": "boom"},
+        "escalation": {
+            "node": "implement",
+            "reason": "stage_error",
+            "error": "boom",
+        },
+        "stop_request": "implement",
+        "retry_command": "custom ci",
+        "verify_status": "fail",
+        "review_status": "findings",
+        "test_status": "fail",
+        "merge_outcome": "conflict",
+        "pr_outcome": "created",
+        "conflict": "dirty",
+        "test_findings": ["x"],
+        "review_findings": ["x"],
+        "verify_output": "old CI output",
+        "verify_command": "old ci",
+        "verify_exit": 1,
+        "verify_command_hint": "old ci",
+        "deploy_command_hint": "old deploy",
+        "implement_summary": "old summary",
+        "implement_commit_url": "https://example.invalid/commit",
+        "review_summary": "old review",
+        "test_output": "old test output",
+        "deploy_output": "old deploy output",
+        "deploy_command": "old deploy",
+        "pr_number": 7,
+        "pr_url": "https://example.invalid/pull/7",
+        "pr_description": "old PR body",
+    }
+
+
+def test_escalation_cancel_clears_the_stale_stage_state():
+    """Issue #17's clean-state contract on CANCEL: the terminal decision
+    clears the same per-stage failure/evidence set the restart clears (plus
+    ``retry_command``) — cancel disposes of the PR and the branch family, so
+    the surviving references point at NOTHING live: the closed issue renders
+    as CLOSED, not as the failed run (no red node, no conflict banner, no
+    stale findings/outputs, no PR reference to the disposed PR)."""
+    graph, cfg, mock, gh = _new_graph("esc-cancel-clean")
+    # The PR the cancel branch must CLOSE before the clear lands (the
+    # ordering pin below): a pull exists on (mock) GitHub for the seeded
+    # number.
+    gh.add_pull(7, f"octo:{_branch('esc-cancel-clean')}", repo="demo")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    # The stale per-stage state of the run that escalated BEFORE the cancel
+    # (seeded at the decision pause — the issue-#16 precedent).
+    graph.update_state(cfg, _stale_stage_state())
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
+    # ... with the ENTIRE seeded stale state cleared ...
+    for field in _TERMINAL_CLEAN_STATE_FIELDS:
+        assert result[field] is None, field
+    # ... the PR-close ORDERING pinned: ``_close_open_pr`` read the PRE-clear
+    # ``pr_number`` (the clear rides in the dict the node RETURNS, applied at
+    # the checkpoint commit — a pre-close state mutation would have closed
+    # NOTHING and recorded "none").
+    assert gh.closed == [7]
+    assert gh.pulls[7]["state"] == "closed"
+    esc = [t for t in result["timeline"] if t["node"] == "escalated"]
+    assert esc[-1]["delta"]["pr"] == "closed"
+    # Terminal metadata + the cancel's existing behavior (unchanged).
+    assert result["status"] == "cancelled"
+    assert result["escalation_choice"] == "cancel"
+    assert result["completed_at"]
+    assert result["worktree"] is None
+    branch = _branch("esc-cancel-clean")
+    assert branch in mock.removed_branches
+
+
+def test_escalation_done_clears_the_stale_stage_state():
+    """Issue #17's clean-state contract on DONE: a done issue is COMPLETE and
+    NOTHING will ever run again to overwrite the stale fields, so the decision
+    itself clears them — the completed issue renders COMPLETE with neutral
+    node cards. The PR is UNTOUCHED on GitHub (cancel is the only path that
+    disposes of PRs); the branch is retained; the worktree goes."""
+    graph, cfg, mock, gh = _new_graph("esc-done-clean")
+    gh.add_pull(7, f"octo:{_branch('esc-done-clean')}", repo="demo")
+    graph.invoke(_initial(), cfg)
+    branch = graph.get_state(cfg).values["branch"]
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    graph.update_state(cfg, _stale_stage_state())
+    result = graph.invoke(Command(resume={"action": "done"}), cfg)
+    assert "__interrupt__" not in result
+    # ... with the ENTIRE seeded stale state cleared ...
+    for field in _TERMINAL_CLEAN_STATE_FIELDS:
+        assert result[field] is None, field
+    # ... terminal metadata kept ...
+    assert result["status"] == "done"
+    assert result["escalation_choice"] == "done"
+    assert result["completed_at"]
+    # ... the worktree goes (disposable), the BRANCH is retained ...
+    assert result["worktree"] is None
+    assert branch not in mock.removed_branches
+    assert branch in mock.remote_branches
+    # ... the open PR is UNTOUCHED on GitHub (no close call on this path) ...
+    assert gh.closed == []
+    assert "state" not in gh.pulls[7] or gh.pulls[7]["state"] != "closed"
+    done_events = [t for t in result["timeline"] if t["node"] == "done"]
+    assert done_events[-1]["delta"]["status"] == "done"
+
+
+def test_escalation_mark_done_after_a_hard_failure_renders_complete():
+    """The reported scenario, end to end: the implement stage fails hard ->
+    the escalation interrupt names it (the dashboard's red/failed treatment +
+    error text) -> "Yes, mark done" -> NO failure markers survive: nothing
+    would ever overwrite them on a terminal thread, so the completed issue
+    renders "Pipeline complete." with neutral node cards (issue #17 — the
+    mark-done twin of issue #16's restart-after-hard-failure test)."""
+    graph, cfg, mock, gh = _full_graph("esc-done-hard-fail")
+    graph.invoke(_initial(), cfg)  # gate1
+    mock.fail_prompts_remaining = 1  # the implement agent explodes -> stage_error
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    # The pre-decision failure state: the red highlight's source.
+    assert result["stage_error"]["node"] == "implement"
+
+    result = graph.invoke(Command(resume={"action": "done"}), cfg)
+    # Complete: NO failure marker survives, the run does not re-pause.
+    assert result["status"] == "done"
+    assert result["escalation_choice"] == "done"
+    assert result["completed_at"]
+    assert result["stage_error"] is None
+    assert result["escalation"] is None
+    assert result["stop_request"] is None
+    assert result["retry_command"] is None
+    assert "__interrupt__" not in result
+
+
+def test_escalation_cancel_after_a_hard_failure_renders_cancelled():
+    """The cancel twin of the reported scenario: hard implement failure ->
+    the escalation interrupt names it -> "Yes, cancel" -> the closed issue
+    carries NO failure markers (the dead run's red nodes, banners, findings
+    and PR references are gone with the clean-state clear) while the cancel's
+    disposal behavior is unchanged."""
+    graph, cfg, mock, gh = _full_graph("esc-cancel-hard-fail")
+    graph.invoke(_initial(), cfg)  # gate1
+    mock.fail_prompts_remaining = 1  # the implement agent explodes -> stage_error
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["node"] == "implement"
+    assert result["stage_error"]["node"] == "implement"
+
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
+    # Cancelled: NO failure marker survives ...
+    assert result["status"] == "cancelled"
+    assert result["escalation_choice"] == "cancel"
+    assert result["completed_at"]
+    assert result["stage_error"] is None
+    assert result["escalation"] is None
+    assert result["stop_request"] is None
+    assert result["retry_command"] is None
+    # ... and the close still rides the timeline (the disposal outcomes).
+    esc = [t for t in result["timeline"] if t["node"] == "escalated"]
+    assert esc[-1]["delta"]["status"] == "cancelled"
+    assert "worktrees" in esc[-1]["delta"]
+    assert "branches" in esc[-1]["delta"]
+
+
 def test_escalation_restart_with_rewritten_issue():
     graph, cfg, mock, gh = _new_graph("esc-rewrite")
     graph.invoke(_initial(), cfg)
