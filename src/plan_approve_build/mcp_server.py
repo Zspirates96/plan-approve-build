@@ -1,4 +1,4 @@
-"""Pipeline MCP server — the agent→system signaling bus (Phase 1).
+"""Pipeline MCP server — the agent→system signaling bus.
 
 The agents' primary channel to the system: every agent stage reports its
 result THROUGH this server, and the node that runs the stage waits for the
@@ -10,8 +10,11 @@ Architecture (``mcp_signals.py`` carries the shared contract):
 - Transport: Streamable HTTP (the SDK's ``streamable_http_app``) at ``/mcp``,
   served by uvicorn — the ``pipeline_mcp`` compose service (one ``docker
   compose up -d`` with the rest of the stack). OpenCode connects to it as a
-  remote MCP server (``opencode mcp add pipeline --url ... --header
-  'Authorization=Bearer {env:PAB_MCP_TOKEN}'`` — see SETUP.md).
+  remote MCP server — registration is AUTOMATIC: the backend injects the
+  ``pipeline`` entry into each issue worktree's runtime MCP set at
+  provisioning. The manual fallback (troubleshooting / interactive sessions
+  on a server's machine): ``opencode mcp add pipeline --url ... --header
+  'Authorization=Bearer {env:PAB_MCP_TOKEN}'`` — see docs/setup.md.
 - Identity: OpenCode sends the CALLING session's id on every tool call
   (``_meta["ai.opencode/sessionID"]``). The node registers each stage session
   in the store registry BEFORE the prompt is sent; every tool call resolves
@@ -102,7 +105,7 @@ log = logging.getLogger("plan_approve_build.mcp_server")
 
 # The server name OpenCode must register it under: the agent sees the tools
 # normalized as ``pipeline_plan_submit`` etc. (``<server>_<tool>``) — the
-# prompt templates reference those names, and SETUP.md mandates this name.
+# prompt templates reference those names, and docs/setup.md mandates this name.
 SERVER_NAME = "pipeline"
 
 INSTRUCTIONS = """Pipeline stage reporting.
@@ -112,7 +115,7 @@ Chat is not the result. Call your stage's submit tool ONCE when done; only the F
 
 # -- the store client -------------------------------------------------------------
 
-# The store layout the read-only info tools read (ARCHITECTURE.md §9). Both
+# The store layout the read-only info tools read (docs/architecture.md §9). Both
 # are RELATIVE namespaces — the Aegra HTTP API user-scopes them like every
 # other ``pipeline/*`` namespace (the same single-tenant posture as the queue
 # worker). They mirror ``queue_worker.THREADS_NS`` and the services'
@@ -370,7 +373,7 @@ async def _submit(
     # decision, and any active stage's wait loop bails on it while preserving
     # the reporter as the escalation source (a marker landing BEFORE the next
     # stage's fresh-send clear is consumed by that clear — the gate-less
-    # chain's coverage limit, ARCHITECTURE.md §6). NOT best-effort: a lost
+    # chain's coverage limit, docs/architecture.md §6). NOT best-effort: a lost
     # marker silently re-creates the reported bug, so a write failure answers
     # the retryable error (safe — report_error never stamps the guard, so the
     # retry never meets it). An UNSTAMPED report_error keeps the signal-only
@@ -1235,7 +1238,7 @@ def main() -> None:  # pragma: no cover — the process entrypoint
     if not token:
         raise SystemExit(
             "MCP_AUTH_TOKEN is required — the OpenCode servers authenticate "
-            "with it (see .env.example / SETUP.md)"
+            "with it (see .env.example / docs/setup.md)"
         )
     url = os.environ.get("AEGRA_URL", "http://localhost:2026")
     port = int(os.environ.get("MCP_PORT", "2027"))

@@ -5,9 +5,9 @@ What the unit suite pins separately (``tests/test_queue.py`` — the worker key
 against the fake transport; ``tests/test_queue_order_parity.py`` — the two
 comparators under Node) and what the queue-page live tests pin on the route
 side (``test_dashboard_queue_page.py`` — the store -> ``/api/queue``
-normalization) leave ONE promise unproven on a running system: ARCHITECTURE.md
-§Issue queue's "the dispatcher, the page's ranks, and the thread page's
-position banner can never disagree" — END TO END.
+normalization) leave ONE promise unproven on a running system:
+docs/architecture.md §Issue queue's "the dispatcher, the page's ranks, and
+the thread page's position banner can never disagree" — END TO END.
 
 These tests prove it on the real stack (real Postgres JSONB store, real
 ``QueueWorker.tick()`` over real HTTP, the real dashboard's ``/api/queue``):

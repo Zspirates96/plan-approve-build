@@ -1305,7 +1305,7 @@ class QueueWorker:
           pause at a gate with the marker pending (a later tick's gate
           branch picks it up) — otherwise the next stage's fresh send
           clears it before its wait runs, the gate-less chain's coverage
-          limit (ARCHITECTURE.md §6).
+          limit (docs/architecture.md §6).
 
         Marker-driven scan (ONE store search — only threads that actually
         carry a pending request are touched; no thread fan-out). The marker
@@ -1413,7 +1413,7 @@ class QueueWorker:
         # No interrupt: the thread is running (an ACTIVE wait may still
         # bail on the marker — otherwise the next stage's fresh send
         # clears it before its wait runs: the gate-less chain's coverage
-        # limit, ARCHITECTURE.md §6) or idle (a later tick picks it up if
+        # limit, docs/architecture.md §6) or idle (a later tick picks it up if
         # the thread pauses at a gate). Leave
         # it — nothing to act on here.
         return False

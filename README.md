@@ -90,4 +90,3 @@ and [docs/architecture.md](docs/architecture.md) (how it works); the root
 2. https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/
 3. https://docs.aegra.dev/introduction
 4. https://opencode.ai/docs
-5. https://docs.e2b.dev/

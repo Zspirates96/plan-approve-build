@@ -2,7 +2,7 @@
 """Small CLI for the plan-approve-build pipeline server (Aegra).
 
 Talks to the Agent Protocol REST API (via langgraph-sdk) — exactly the
-surface the future dashboard will use. No direct graph imports.
+surface the dashboard uses. No direct graph imports.
 
 Examples:
     uv run cli.py start --issue "Add rate limiting to /api/build"

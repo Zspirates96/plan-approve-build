@@ -707,7 +707,7 @@ def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
     stage must never re-bail on it. The clear cannot tell that intended
     case from a marker that landed BEFORE this fresh send in a gate-less
     chain (implement→verify→...): such a late report is consumed here and
-    reaches no wait — the documented coverage limit (ARCHITECTURE.md §6);
+    reaches no wait — the documented coverage limit (docs/architecture.md §6);
     an entry check that would close the gap was rejected on precedence (it
     would let a pending marker override a human gate APPROVE that raced the
     worker's tick). Deleted when the store exposes
@@ -849,7 +849,7 @@ def _read_agent_error(services: Any, thread_id: str | None) -> dict | None:
     report bails the CURRENT wait — the marker is thread-level, so EVERY
     wait active when it lands sees it; a marker landing BEFORE the next
     stage's fresh-send clear is consumed by that clear and reaches no wait
-    — the gate-less chain's coverage limit, ARCHITECTURE.md §6). Same
+    — the gate-less chain's coverage limit, docs/architecture.md §6). Same
     contract as :func:`_read_halt`: ``None`` when
     absent, unreadable, or consumed (a tombstone reads as "no report")."""
     ns = getattr(services, "events_ns", None)
@@ -879,7 +879,7 @@ def _check_agent_error(services: Any, thread_id: str | None) -> None:
     rides into the error so ``work_node`` escalates from the REPORTING stage,
     not whichever later node happens to consume the marker. Coverage limit: a
     marker that landed BEFORE this stage's fresh send was already consumed by
-    that clear — a gate-less chain drops such reports (ARCHITECTURE.md §6).
+    that clear — a gate-less chain drops such reports (docs/architecture.md §6).
     ``work_node`` turns the raise into the standard stage_error escalation —
     the message rides into the retry feedback, the kind tags the context (the
     in-wait error-signal path's outcome, exactly)."""
