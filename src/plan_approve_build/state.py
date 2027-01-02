@@ -177,7 +177,7 @@ class PipelineState(TypedDict, total=False):
     # carries its error code / exit code — they ride ``feedback`` into the
     # implement stage when a failure bounces
     merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (the pr gate's merge node)
-    stage_error: dict | None  # {node, error} set when a work node fails hard
+    stage_error: dict | None  # {node, error} set when a work node fails hard; cleared when the named node runs to success (the work wrapper) AND by the escalation restart (a restarted issue renders clean — issue #16)
     # ``draft``: the issue was submitted but NOT started — no run was
     # created, so no stage ran and no branch/worktree exists. The
     # dashboard's new-issue flow writes this status directly; the thread
