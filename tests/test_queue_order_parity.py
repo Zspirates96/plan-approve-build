@@ -1,4 +1,4 @@
-"""Cross-language parity for the queue ORDER rule (ARCHITECTURE.md §Issue
+"""Cross-language parity for the queue ORDER rule (docs/architecture.md §Issue
 queue: "the rule is identical in all three comparators").
 
 The dispatcher sorts with ``queue_worker.py::_queue_sort_key`` (Python); the

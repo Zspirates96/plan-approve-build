@@ -32,8 +32,11 @@ lockfile, so what you test locally is what ships.
   server and its CLI — the open-source replacement for LangSmith Deployments),
   `langgraph` (the graph library Aegra runs), `langgraph-sdk` (the client the
   CLI and the dashboard use — Aegra is SDK-compatible), `mcp` (the pipeline MCP
-  server), `langchain` / `langchain-anthropic` (top-level; everything else is
-  pinned transitively in `uv.lock`). The optional `live` extra adds Playwright
+  server), `langchain` / `langchain-anthropic` (the agent tooling), `httpx`
+  (the HTTP clients), `redis` (the event bus's wake-up layer), `uvicorn` (the
+  MCP server's HTTP layer), and `pytest` + `pytest-timeout` (the test runner)
+  are the direct dependencies — every other package is pinned transitively in
+  `uv.lock`. The optional `live` extra adds Playwright
   for browser-backed live tests; install it with `uv sync --extra live` (or run
   pytest with `--extra live`).
 - **Python**: `requires-python = ">=3.12"` — local dev uses 3.13 (pinned in
@@ -81,26 +84,32 @@ uv sync
 ### Why
 
 The agents that do the work run on **OpenCode servers**, and the configuration
-they need — documentation MCP servers, the browser-automation MCP server, the
-pipeline's reporting MCP server, and the CodeGraph index — travels with the
-clone. A correctly configured `opencode.json` means anyone who opens the repo
-gets the full toolchain with no install step; a misconfigured one means agents
-that cannot look things up, cannot drive a browser, or — worst — cannot report
-their stage's result and time out.
+they need splits in two: the documentation MCP servers travel with the clone
+in `opencode.json`, while the runtime toolchain — the pipeline's reporting MCP
+server, the browser-automation MCP server, and the CodeGraph index — is
+injected into each issue's worktree at provisioning, so no agent ever waits
+on a manual registration step. A correctly configured `opencode.json` means
+anyone who opens the repo can look things up immediately; a broken injection
+means agents that cannot drive a browser or — worst — cannot report their
+stage's result and time out.
 
 ### Details
 
 The project config is `opencode.json` at the repo root (committed; OpenCode
-hot-reloads it on save — no restart needed). Each MCP entry and what it is
+hot-reloads it on save — no restart needed). It carries ONLY the two
+documentation MCP servers; the other three entries are NOT config-file
+entries — the backend injects `pipeline` / `playwright` / `codegraph` into
+each issue worktree's runtime MCP registry at provisioning (the jsonc blocks
+below document those runtime shapes). The full set and what each entry is
 for:
 
-| Entry | Type | Why it exists |
-| --- | --- | --- |
-| `aegra-docs` | remote (`https://docs.aegra.dev/mcp`) | Real-time access to the Aegra server docs: deployment, configuration, auth, HITL, threads/state, streaming, cron, observability |
-| `docs-langchain` | remote (`https://docs.langchain.com/mcp`) | Real-time access to the LangGraph docs: graphs, state/reducers, `interrupt()`/`Command`, checkpointers — the graph code itself |
-| `playwright` | remote (the stack's Playwright MCP service) | Browser automation: the **test stage's** UI probes and any UI verification. Runs ONCE on the machine hosting the PAB stack (the `playwright_mcp` compose service, §9) and every managed session reaches it REMOTELY — the backend injects the entry into each issue worktree **automatically at provisioning** (best effort: a missing URL or an unreachable service only warns — the agent falls back to non-browser probes and reports what it could not verify; see §7) |
-| `pipeline` | remote (the stack's MCP server) | The agent→system reporting bus — every agent stage ends by calling its `pipeline_*` tool. Registered per OpenCode server **automatically at provisioning** (see below) |
-| `codegraph` | local (`codegraph serve --mcp`) | Code intelligence over the checkout — symbol search, call paths, blast radius in one call (see §3) |
+| Entry | Type | Where it lives | Why it exists |
+| --- | --- | --- | --- |
+| `aegra-docs` | remote (`https://docs.aegra.dev/mcp`) | committed `opencode.json` | Real-time access to the Aegra server docs: deployment, configuration, auth, HITL, threads/state, streaming, cron, observability |
+| `docs-langchain` | remote (`https://docs.langchain.com/mcp`) | committed `opencode.json` | Real-time access to the LangGraph docs: graphs, state/reducers, `interrupt()`/`Command`, checkpointers — the graph code itself |
+| `playwright` | remote (the stack's Playwright MCP service) | runtime injection at provisioning (§7) | Browser automation: the **test stage's** UI probes and any UI verification. Runs ONCE on the machine hosting the PAB stack (the `playwright_mcp` compose service, §9) and every managed session reaches it REMOTELY — the backend injects the entry into each issue worktree **automatically at provisioning** (best effort: a missing URL or an unreachable service only warns — the agent falls back to non-browser probes and reports what it could not verify; see §7) |
+| `pipeline` | remote (the stack's MCP server) | runtime injection at provisioning (below) | The agent→system reporting bus — every agent stage ends by calling its `pipeline_*` tool. Registered per OpenCode server **automatically at provisioning** (see below) |
+| `codegraph` | local (`codegraph serve --mcp`) | runtime injection at provisioning (§3) | Code intelligence over the checkout — symbol search, call paths, blast radius in one call (see §3) |
 
 The two documentation MCPs need no sign-in (public docs servers). To
 (re)create them:
@@ -187,10 +196,11 @@ pap artifact — source, git, the store, the dashboard, or any config file on
 any disk (the runtime registry is memory-only) — and crosses the wire only on
 the authenticated backend→OpenCode API call that already carries the OpenCode
 server password (Basic auth), landing only in the OpenCode server's process
-memory. The committed `opencode.json` / `docker-compose.override.yml` carry a
-literal token and a LAN address for homelab convenience — treat that as
-provisioning debt, not the pattern; for config-file entries the safe pattern
-is the `{env:…}` placeholder above. Rotating a live secret is an ops task,
+memory. The committed `opencode.json` carries no secrets at all (only the
+two public docs servers), and `docker-compose.override.yml` references only
+`${MCP_AUTH_TOKEN:-change-me}`-style env defaults — no literal token or
+address in any committed file. For config-file entries the safe pattern is
+the `{env:…}` placeholder above. Rotating a live secret is an ops task,
 not a doc edit — and rotation converges automatically (every provisioning
 re-asserts the current token).
 
@@ -367,7 +377,7 @@ setup.
 #### Verify
 
 ```sh
-opencode mcp list            # aegra-docs + docs-langchain + pipeline connected
+opencode mcp list            # aegra-docs + docs-langchain connected (the `pipeline` entry is per-worktree, injected at provisioning — §2)
 npx skills list              # aegra + langchain-build-agent, project scope
 ```
 
@@ -400,9 +410,10 @@ stale or missing code.
   codegraph init        # or: codegraph index — rebuilds from scratch
   ```
 
-- **The MCP entry is already in `opencode.json`** (§2): the local `codegraph`
-  server runs `codegraph serve --mcp` and serves the index of the directory
-  OpenCode was started in. In a session the tools are named
+- **The MCP entry is injected at provisioning** (§2): the backend injects a
+  local `codegraph` entry (`codegraph serve --mcp`) into each issue worktree's
+  runtime MCP set; it serves the index of the directory OpenCode was started
+  in. In a session the tools are named
   `codegraph_codegraph_explore` and friends; the shell equivalent
   (`codegraph explore "<query>"`) always works.
 - **Keep it fresh**: the file watcher syncs ~1s after writes; after a long
@@ -569,6 +580,16 @@ What runs server-free:
   `dashboard/lib/default-pipeline.json` drifts from the Python
   `DEFAULT_PIPELINE_CONFIG`; regenerate with `uv run python -m
   plan_approve_build.export_default`.
+- **`tests/test_queue_order_parity.py`** — the queue ORDER rule's
+  cross-language parity: the Python dispatch key (`queue_worker.py`) and the
+  dashboard's TypeScript comparator (`lib/queue.ts`, run under Node's type
+  stripping) must agree — manual order first, FIFO ties, and the
+  malformed-rank tolerance on both sides.
+- **`tests/test_docs_links.py`** — the doc set's link + anchor-integrity
+  guard (issue #40): every relative link target exists with GitHub's exact
+  casing and every `#anchor` resolves under GitHub's slug rules, across
+  README / AGENTS / `docs/**` / `dashboard/*.md` — a move or rename cannot
+  silently 404 on GitHub.
 - **`conftest.py`** (root) pins the package under test to THIS checkout —
   the suite always imports the code it sits next to, even when the venv
   belongs to another checkout's editable install.
@@ -598,8 +619,8 @@ run:
 Stand up the minimal server for them: `uv run aegra dev` (§4), then
 `uv run pytest tests/test_resume.py`.
 
-**`tests/live/`** — the full live suite (60 modules / 320 collected tests as
-of 2027-01-01): the real stack over real HTTP, with the OpenCode server itself
+**`tests/live/`** — the full live suite (61 modules / 327 collected tests as
+of 2027-01-02): the real stack over real HTTP, with the OpenCode server itself
 faked by `tests/live/mock_opencode_server.py` (the unit suite's `MockOpenCode`
 handler wrapped in real HTTP), plus Playwright-driven dashboard modules.
 Three modules are local probes and need only `PAB_LIVE=1`, not the shared
@@ -881,6 +902,7 @@ Environment variables (the full reference is
 | `QUEUE_USER_ID` | queue worker | the store user whose queue the worker serves (default `anonymous` — Aegra's no-auth mode) |
 | `MCP_AUTH_TOKEN` | MCP server, server (backend) | the shared bearer token — the MCP service requires it (default `change-me`; SET IT); the runtime injection resolves the pipeline entry's bearer from it too; must match `PAB_MCP_TOKEN` on the OpenCode servers for the MANUAL registration path (§2) |
 | `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
+| `MCP_LOG_LEVEL` | MCP server | the service's Python logging level (default `INFO`) |
 | `PAB_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the pipeline MCP host — injected into every agent server's MCP registry at provisioning (every issue's work stages, replace semantics). Co-located stack → `http://127.0.0.1:2027/mcp` (`MCP_PORT` + the `/mcp` path). Unset → provisioning FAILS LOUDLY at the node (agents cannot report without it); the entry's bearer comes from `MCP_AUTH_TOKEN` in the same `.env` |
 | `PAB_PLAYWRIGHT_MCP_URL` | server (backend) | the address the OpenCode servers use to REACH the stack-local Playwright MCP service — injected as a remote `playwright` entry into every agent server's worktree registry at provisioning (best effort). An HTTP(S) URL ending in `/mcp`, reachable FROM every OpenCode server hosting agent sessions. Co-located stack → `http://127.0.0.1:2028/mcp` (`PLAYWRIGHT_MCP_PORT` + the `/mcp` path); stack apart → the PAB host's LAN/Tailscale address. Unset / invalid / unreachable → a WARNING and the entry is skipped (agents degrade to non-browser probes) — NEVER fatal |
 | `PLAYWRIGHT_MCP_PORT` | compose | the Playwright MCP service's HOST port (default 2028), mapped to the container's 8931 listener |
@@ -914,7 +936,7 @@ one layer.
 ```sh
 uv run python -c "import aegra_api, langgraph, langgraph_sdk; print('python deps OK')"
 uv run aegra version         # aegra-cli + aegra-api versions
-opencode mcp list            # aegra-docs + docs-langchain + pipeline connected
+opencode mcp list            # aegra-docs + docs-langchain connected (the `pipeline` entry is per-worktree, injected at provisioning — §2)
 npx skills list              # aegra + langchain-build-agent, project scope
 codegraph status             # index healthy in THIS worktree (§3)
 docker compose ps playwright_mcp   # the stack's browser MCP service is up (§9)

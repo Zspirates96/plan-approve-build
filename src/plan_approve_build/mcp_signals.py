@@ -142,7 +142,7 @@ HALT_KEY = "halt"
 # the human's answer to the report, so a stale request must never re-bail the
 # retried stage. LIMIT: the clear cannot tell that case from a marker landing
 # BEFORE the next stage's fresh send in a gate-less chain — such a report is
-# consumed there and reaches no wait (ARCHITECTURE.md §6).
+# consumed there and reaches no wait (docs/architecture.md §6).
 AGENT_ERROR_KEY = "agent_error"
 
 
@@ -308,7 +308,7 @@ def error_payload(
     node raises (:class:`~plan_approve_build.nodes.agents.AgentReportedError`)
     — ``message`` rides into the retry feedback, ``kind`` tags the escalation
     context, and the stamped stage identity identifies the reporting stage
-    (informational in Phase 1; the escalation decision stays human)."""
+    (informational; the escalation decision stays human)."""
     return {
         "status": STATUS_ERROR,
         "message": message,

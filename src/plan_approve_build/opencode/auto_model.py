@@ -14,8 +14,12 @@ most used):
       The table is maintained by the pipeline itself (the node acquires a
       holder when a run starts on a resolved model; the MCP server and the
       node release it when that model calls a submit / ``report_error``
-      tool) — NOT by probing OpenCode. That is the fix for the submit-window
-      race: after a model submits its node output its OpenCode session stays
+      tool) — NOT by probing OpenCode. Every ``work.model`` form is
+      normalized to the ``provider/model-id`` attribution key
+      (:func:`resolved_model_ref`) at acquire / registry-stamp time, so a
+      dict pin counts and releases EXACTLY like a string pin — only a
+      server-default run (``None``) stays unattributed. That is the fix for
+      the submit-window race: after a model submits its node output its
       "active" for a brief moment while the turn finishes, and the old
       per-node probe read it as busy; the table releases the model the
       INSTANT it reports, so the next node sees it free. A curated model is
@@ -38,11 +42,15 @@ sync-seeded foreign sessions) pinned to each curated model — not token
 throughput, latency, or CPU. The resolver re-evaluates it FROM THE TABLE on
 every agent-node execution and makes NO OpenCode state probe per resolution.
 
-The table is re-synced with OpenCode ONLY at the two points the issue
-prescribes — issue creation (the thread's first agent run) and worker restart
-(:func:`sync_model_load`). Between syncs the pipeline tracks state through the
-MCP tool calls the model makes, so a foreign session starting/stopping
-mid-issue is only noticed at the next sync (a bounded, self-healing drift).
+The table is re-synced with OpenCode ONLY at the two points — issue creation
+and worker restart (:func:`sync_model_load`). "Issue creation" means the
+thread's FIRST agent run of a FRESH-START cycle: the guard fires while both
+``state.sessions`` and ``state.stage_models`` are empty, and an escalation
+``restart`` wipes both — so a restarted pipeline re-arms the guard and
+re-syncs on its first agent run. Between syncs the pipeline tracks state
+through the MCP tool calls the model makes, so a foreign session
+starting/stopping mid-issue is only noticed at the next sync (a bounded,
+self-healing drift).
 
 The availability probe and the sync target the stage's ROLE server ONLY
 (``services.client_for(role)`` — the server that will host the session:

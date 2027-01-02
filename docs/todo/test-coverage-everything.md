@@ -29,16 +29,18 @@ suite's defining property: `uv run pytest` stays green server-free.
 | `tests/test_pipeline.py` | Schema + compiler + factory: config validation, merge-node wiring, agent-reported shell commands, services loading, the pin lifecycle |
 | `tests/test_queue.py` | The FIFO dispatcher tick-by-tick over `httpx.MockTransport`: ordering, slots, concurrency, pause, poison pills, the zombie sweep, the agent-error pass |
 | `tests/test_mcp_server.py` | The pipeline MCP server: registry resolution, kind validation, the one-shot guard, the model-load release on submit/error (exactly once), the publisher, the bearer auth, tool schemas/descriptions |
-| `tests/test_auto_model.py` | The `"auto"` model sentinel: the internal holder-table load read (no per-resolution OpenCode probe), availability probes, least-loaded fallback, and the issue-creation/restart `sync_model_load` |
+| `tests/test_auto_model.py` | The `"auto"` model sentinel: the internal holder-table load read (no per-resolution OpenCode probe), availability probes, least-loaded fallback, the `sync_model_load` contract (issue creation — re-armed by an escalation restart, which wipes `sessions` + `stage_models` — and worker restart), and `resolved_model_ref` normalization (a dict pin attributes + releases exactly like a string pin) |
 | `tests/test_node_metadata.py` | Node metadata shape |
 | `tests/test_default_fixture.py` | Drift guard: `dashboard/lib/default-pipeline.json` vs the Python `DEFAULT_PIPELINE_CONFIG` |
+| `tests/test_queue_order_parity.py` | The queue ORDER rule's cross-language parity: `queue_worker.py::_queue_sort_key` vs `dashboard/lib/queue.ts::compareQueueOrder` (under Node's type stripping) — manual order first, FIFO ties, malformed-rank tolerance on BOTH sides |
+| `tests/test_docs_links.py` | The doc set's link + anchor-integrity guard (issue #40): every relative link exists (GitHub's exact casing) and every `#anchor` resolves (GitHub slug rules) across README / AGENTS / docs / dashboard markdown |
 | `tests/test_dashboard_*.py` (13 files) | **Dashboard source pinning**: Python tests that read the dashboard's TypeScript source and assert expected patterns (attempt counts, auto-model selection, card styles, pipeline labels, output copy, notification sound, thread config resolution, decision changes / status, escalation and PR-merge bypass, session-link tokens) — string-level guards, NOT behavior tests |
 | `tests/mock_opencode.py` | The harness: `httpx.MockTransport` interception (real client code runs), `MockOpenCode` / `MockGitHub` / `FakeStore` / `FakeRedis` / `SignalBus`, `mock_services()` |
 | `conftest.py` (root) | Pins the package under test to THIS checkout (hermetic imports) |
 
 ### Live suite (`tests/live/`, opt-in gate — `PAB_LIVE=1` + booted endpoints)
 
-60 modules / 320 collected tests (2027-01-01) over the REAL stack: real
+61 modules / 327 collected tests (2027-01-02) over the REAL stack: real
 Aegra server + real Postgres checkpointer + real HTTP clients, with the
 OpenCode server faked by `tests/live/mock_opencode_server.py` (the unit
 suite's handler wrapped in real HTTP). Most dashboard modules drive a real

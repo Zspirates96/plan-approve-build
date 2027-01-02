@@ -19,9 +19,10 @@ explicit migration to named configs.
 
 With an empty store the built-in ``DEFAULT_PIPELINE_CONFIG`` is used (the full
 pipeline: plan → gate → implement → verify → test → review → gate → pr →
-gate → merge → deploy — the gate after pr merges the PR on approve; skipping
-it ships nothing and leaves the PR open); work stages need OpenCode servers
-configured in ``pipeline/servers`` (without them, a run fails per-thread at
+gate → merge → deploy — the gate after pr ALWAYS merges the PR, on approve
+AND on skip: a skip merges the PR and then skips the deploy stage — merge,
+don't ship); work stages need OpenCode servers configured in
+``pipeline/servers`` (without them, a run fails per-thread at
 the escalation decision point with an actionable message).
 """
 
