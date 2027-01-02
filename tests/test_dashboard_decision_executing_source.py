@@ -86,8 +86,9 @@ def test_executing_phase_classification_in_the_banner_effect() -> None:
     assert effect.index("if (await threadHasActiveRun(threadId)) {") < effect.index(
         "setDecisionQueued(decision && spot ? { ...spot, decision } : null);"
     )
-    # ... and the executing branch commits its state + poller ref.
-    assert "setDecisionExecuting({ action: decision?.action ?? remembered });" in effect
+    # ... and the executing branch commits its state + poller ref (through
+    # the shared enterExecuting helper — see the receipt-clearing pin).
+    assert "enterExecuting(decision?.action ?? remembered);" in effect
     assert "decisionExecutingRef.current = true;" in effect
     # The action naming: the item's payload while it lingers, else the
     # last action seen for THIS thread (the dispatcher deletes the item
@@ -114,6 +115,57 @@ def test_executing_phase_classification_in_the_banner_effect() -> None:
         "interface StageModelSource", 1
     )[0]
     assert 'r.status === "running" || r.status === "pending"' in helper
+
+
+def test_every_decision_call_site_passes_the_executing_prop() -> None:
+    """The issue's named surface is the ESCALATION card. A call-site that
+    passes queuedDecision but NOT decisionExecuting renders the stale
+    REGISTERED treatment during the window (heading 'Escalation decision
+    registered', the receipt note, ALL controls visible) while the banner
+    says 'Decision executing' — the reported regression (the card
+    re-arming after the decision) still present in the exact flow the issue
+    names. The page-wide ``decisionExecuting={decisionExecuting}`` string
+    is satisfied by a SINGLE wiring alone, so the wiring is pinned at EVERY
+    call-site (the same per-tag pattern as the escalation card's thread key
+    in test_dashboard_escalation_card_source.py)."""
+    page = _read(_THREAD_PAGE)
+    esc_tag = page.split("<EscalationCard", 1)[1].split("sourceKind=", 1)[0]
+    assert "decisionExecuting={decisionExecuting}" in esc_tag, (
+        "the EscalationCard call-site lost decisionExecuting — the card "
+        "would render the stale registered treatment during the executing "
+        "window (the reported regression)"
+    )
+    gate_tag = page.split("<GateCard", 1)[1].split("mergeOnApprove=", 1)[0]
+    assert "decisionExecuting={decisionExecuting}" in gate_tag, (
+        "the GateCard call-site lost decisionExecuting"
+    )
+    indicator_tag = page.split("<StageIndicator", 1)[1].split("onStopQueue=", 1)[0]
+    assert "decisionExecuting={decisionExecuting}" in indicator_tag, (
+        "the StageIndicator call-site lost decisionExecuting"
+    )
+
+
+def test_executing_phase_clears_the_registered_receipt() -> None:
+    """Entering the executing phase clears the registered receipt (BOTH
+    executing branches go through the shared helper). The node panels'
+    decision label checks decisionQueued FIRST, so a receipt riding the
+    window renders 'decision registered: <action>' while the banner says
+    'Decision executing' — EXECUTING takes precedence over the registered
+    receipt; the panels must not contradict it."""
+    page = _read(_THREAD_PAGE)
+    effect = _banner_effect_src(page)
+    helper = effect.split("const enterExecuting = (action: string | null) => {", 1)[
+        1
+    ].split("};", 1)[0]
+    assert "setDecisionQueued(null);" in helper
+    assert "decisionQueuedRef.current = false;" in helper
+    assert "setDecisionExecuting({ action });" in helper
+    assert "decisionExecutingRef.current = true;" in helper
+    # Both executing branches (the direct runs-check AND the bounded
+    # re-check) enter the phase through the helper.
+    assert effect.count("enterExecuting(") >= 2
+    assert "enterExecuting(decision?.action ?? remembered);" in effect
+    assert "enterExecuting(registeredDecisionRef.current?.action ?? null);" in effect
 
 
 def test_thread_switch_guards_reset_the_executing_state() -> None:

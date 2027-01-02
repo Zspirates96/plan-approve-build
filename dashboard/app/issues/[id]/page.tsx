@@ -615,6 +615,17 @@ export default function ThreadDetailPage() {
       setDecisionExecuting(null);
       decisionExecutingRef.current = false;
     };
+    // Entering the EXECUTING phase: clear the registered receipt FIRST —
+    // the node panels' decision label checks decisionQueued FIRST, so a
+    // receipt riding the window would render "decision registered: <action>"
+    // while the banner says "Decision executing" (EXECUTING takes precedence
+    // over the registered receipt — the panels must not contradict it).
+    const enterExecuting = (action: string | null) => {
+      setDecisionQueued(null);
+      decisionQueuedRef.current = false;
+      setDecisionExecuting({ action });
+      decisionExecutingRef.current = true;
+    };
     (async () => {
       try {
         // Meta for every banner status; queue items only while queued or
@@ -697,8 +708,7 @@ export default function ThreadDetailPage() {
             registeredDecisionRef.current?.thread === threadId
               ? registeredDecisionRef.current.action
               : null;
-          setDecisionExecuting({ action: decision?.action ?? remembered });
-          decisionExecutingRef.current = true;
+          enterExecuting(decision?.action ?? remembered);
           return;
         }
         if (cancelled) return;
@@ -713,10 +723,7 @@ export default function ThreadDetailPage() {
           await new Promise((r) => setTimeout(r, 600));
           if (cancelled) return;
           if (await threadHasActiveRun(threadId)) {
-            setDecisionExecuting({
-              action: registeredDecisionRef.current?.action ?? null,
-            });
-            decisionExecutingRef.current = true;
+            enterExecuting(registeredDecisionRef.current?.action ?? null);
             return;
           }
         }
@@ -2315,6 +2322,7 @@ export default function ThreadDetailPage() {
             attempts={values.attempts}
             currentModel={currentModel ?? undefined}
             queuedDecision={decisionQueued}
+            decisionExecuting={decisionExecuting}
             sourceKind={escalationSourceStage?.kind}
             sourceCommand={escalationSourceCommand}
             onDecide={decide}
